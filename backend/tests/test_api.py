@@ -328,6 +328,25 @@ def test_close_rejects_implementation_longer_than_five_sentences(client: TestCli
     assert accepted.json()["implementation"] == "The close endpoint now stores a short implementation summary."
 
 
+def test_feedback_message_length_matches_client_limit(client: TestClient) -> None:
+    client.headers["X-Feedback-Session"] = str(uuid4())
+    payload = {
+        "kind": "ui",
+        "priority": "P3",
+        "platform": "web",
+        "source": "arena",
+        "player_name": "Sam",
+    }
+    for length, expected in ((999, 201), (1000, 201), (1001, 422)):
+        response = client.post(
+            "/api/feedback/private",
+            json={**payload, "message": "a" * length},
+        )
+        assert response.status_code == expected, length
+        if expected == 201:
+            assert len(response.json()["message"]) == length
+
+
 def test_rejects_empty_feedback(client: TestClient) -> None:
     response = client.post(
         "/api/feedback",
