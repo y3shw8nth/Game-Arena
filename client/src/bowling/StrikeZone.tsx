@@ -1,14 +1,22 @@
+import { useDuel } from "../club/arenaDuel";
 import { StagePoster } from "../StagePoster";
-import {angles, type Angle } from "./camera";
+import type { Angle } from "./camera";
+import { CameraMenu } from "./CameraMenu";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useEffect, useRef, useState } from "react";
-import { Image, Platform, Pressable, StyleSheet, Text, View, useWindowDimensions } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View, useWindowDimensions } from "react-native";
 import { Canvas } from "./Canvas";
 import { Lane } from "./Lane";
-import { advance, newMatch, simulate, symbols, totals, type Roll, type Shot } from "./game";
+import { advance, markRoll, newMatch, simulate, symbols, totals, type Roll, type Shot } from "./game";
 import { effects } from "./sound";
-import { GameFrame, MaximizeButton } from "../GameFrame";
+import { GameFrame, MaximizeButton, gameStageFrame } from "../GameFrame";
 import { WarmShaders } from "../warmShaders";
+import {useCanvasQuality} from "../graphicsQuality";
+import { StageNote } from "./StageNote";
+import {useSpacebarStartReplay} from "../useSpacebarStartReplay";
+import {useGameSession} from "../gameSessionContext";
+import {BoostBar} from "../boosts/BoostBar";
+import {useBoosts} from "../boosts/useBoosts";
 
 const BEST="strike-zone-device-best";
 const initial:Shot={start:0,aim:0,hook:0,speed:30};
@@ -45,12 +53,27 @@ function summarize(card:number[][]):BowlingResult {
   };
 }
 
+function replayRoll([start,aim,hook,speed,knocked]:number[],rack:number[]) {
+  const shot={start,aim,hook,speed};
+  const roll=simulate(shot,rack);
+  // The server used the accepted count for turn order. Keep it even on a rounding difference.
+  if(roll.left.length!==rack.length-knocked){
+    roll.left=[...roll.left,...rack.filter(id=>!roll.left.includes(id))].slice(0,rack.length-knocked);
+  }
+  return {shot,roll};
+}
+
 export function StrikeZone({blocked,onRoll,onGameOver}:{
   blocked:boolean;
   onRoll:(report:BowlingReport)=>void;
   onGameOver:(result:BowlingResult)=>Promise<string>;
 }) {
-  const [match,setMatch]=useState(()=>newMatch(1));
+  const quality=useCanvasQuality("percentage");
+  const duel=useDuel("strike_zone");
+  const pending=useRef(false);
+  const [submitted,setSubmitted]=useState<number|null>(null);
+  const [match,setMatch]=useState(()=>newMatch(duel?2:1));
+  const [started,setStarted]=useState(false);
   const [shot,setShot]=useState(initial);
   const [turn,setTurn]=useState<Turn|null>(null);
   const [last,setLast]=useState<Turn|null>(null);
@@ -63,25 +86,74 @@ export function StrikeZone({blocked,onRoll,onGameOver}:{
   const [color,setColor]=useState(0);
   const [reset,setReset]=useState(false);
   const [audio]=useState(effects);
+  const boosts=useBoosts("strike_zone");
+  const [powerRolls,setPowerRolls]=useState(0);
+  // The frame before the last open ball, so the Retry boost can put it back.
+  const [undo,setUndo]=useState<{match:ReturnType<typeof newMatch>;last:Turn|null;result:string}|null>(null);
   const busy=useRef(false);
   const {width,height}=useWindowDimensions();
+  const [stage,setStage]=useState({width:0,height:0});
+  const compactCamera=stage.width<560;
   const card=match.cards[match.player];
   const frame=card[card.length-1];
-  const locked=!!turn||match.done||reset;
+  const applied=match.cards.reduce((n,c)=>n+c.flat().length,0);
+  const mine=!duel||duel.seat===match.player;
+  const onlineHeld=!!duel?.pauseState;
+  const waitingToStart=!duel&&!started;
+  const choosingMatch=!duel&&(waitingToStart||reset||match.done);
+  const locked=waitingToStart||!!turn||match.done||reset||blocked||!!boosts.pending||onlineHeld||submitted===applied||!mine||
+    (!!duel&&(!duel.live||applied!==duel.events.length));
   const scores=match.cards.map(c=>totals(c).reduce<number>((v,n)=>n??v,0));
+  const held=blocked||reset;
+  const soloStarted=started&&!match.done;
+  useGameSession(duel?(duel.live?"online":"idle"):soloStarted?"solo":"idle",{
+    runKey:gameRef.current,
+    summarize:()=>`${scores[0]} points · Frame ${card.length}`,
+  });
+  const pauseMotion=duel?onlineHeld:held;
+  useEffect(()=>{audio.pause(pauseMotion);},[audio,pauseMotion]);
   useEffect(()=>{
     void AsyncStorage.getItem(BEST).then(v=>setBest(n=>Math.max(n,Number(v)||0))).catch(()=>{});
     return ()=>audio.close();
   },[audio]);
+
+  useEffect(()=>{
+    if(!blocked) duel?.ready();
+  },[blocked,duel]);
+
+  useEffect(()=>{
+    if(!duel?.live||blocked||onlineHeld||busy.current||match.done||applied>=duel.events.length) return;
+    pending.current=false;
+    busy.current=true;
+    // Catch up on a reconnect, then animate the latest accepted ball for both players.
+    let current=match;
+    for(let i=applied;i<duel.events.length-1;i++){
+      current=advance(current,replayRoll(duel.events[i].data,current.rack).roll.left);
+    }
+    const event=duel.events[duel.events.length-1];
+    const {shot,roll}=replayRoll(event.data,current.rack);
+    setMatch(current);
+    setShot(shot);
+    setTurn({roll:markRoll(current,roll),replay:false,color:colors[color]});
+    if(sound) audio.roll(roll.impact);
+  },[blocked,onlineHeld,duel?.live,duel?.events,duel?.events.length,match,applied,audio,color,sound]);
 
   function change(key:keyof Shot,delta:number){
     const max=controls.find(c=>c[0]===key)![3];
     setShot(s=>({...s,[key]:Math.max(key==="speed"?22:-max,Math.min(max,Math.round((s[key]+delta)*100)/100))}));
   }
   function launch(replay=false){
-    if(busy.current||reset||(!replay&&match.done)||(replay&&!last)) return;
+    if(waitingToStart||busy.current||reset||blocked||(!replay&&match.done)||(replay&&!last)) return;
+    if(duel){
+      if(locked||pending.current||replay) return;
+      pending.current=true;
+      setSubmitted(applied);
+      const count=match.rack.length-simulate(shot,match.rack).left.length;
+      duel.play([shot.start,shot.aim,shot.hook,shot.speed,count]);
+      return;
+    }
     busy.current=true;
-    const next=replay&&last?{...last,replay:true}:{roll:simulate(shot,match.rack),replay:false,color:colors[color]};
+    const next=replay&&last?{...last,replay:true}:{roll:markRoll(match,simulate(shot,match.rack,powerRolls>0)),replay:false,color:colors[color]};
     setTurn(next);
     if(sound) audio.roll(next.roll.impact);
   }
@@ -90,18 +162,24 @@ export function StrikeZone({blocked,onRoll,onGameOver}:{
     busy.current=false;
     setTurn(null);
     if(turn.replay) return;
-    const {left,gutter}=turn.roll;
+    const {left,gutter,mark}=turn.roll;
     const count=match.rack.length-left.length;
     const next=advance(match,left);
-    setResult(gutter?"Gutter ball":count===10?"Strike!":!left.length?"Spare!":count===0?"Miss":count+" pin"+(count===1?"":"s")+" down");
+    setResult(gutter?"Gutter ball":mark==="X"?"Strike!":mark==="/"?"Spare!":count===0?"Miss":count+" pin"+(count===1?"":"s")+" down");
     setMatch(next);
+    // A strike or spare already counted toward challenges, and the final ball posts the score.
+    setUndo(!duel&&!next.done&&mark!=="X"&&mark!=="/"?{match,last,result}:null);
+    setPowerRolls(left=>Math.max(0,left-1));
     setLast(turn);
     setShot(initial);
+    if(duel){
+      duel.progress(summarize(next.cards[duel.seat]).score,next.done);
+      return;
+    }
     const mine=match.player===0;
-    const mark=mine?symbols(next.cards[0][card.length-1]).split(" ").pop():"";
     const summary=summarize(next.cards[0]);
     if(mine||next.done) onRoll({
-      pins:mine?count:0,strikes:mark==="X"?1:0,spares:mark==="/"?1:0,
+      pins:mine?count:0,strikes:mine&&mark==="X"?1:0,spares:mine&&mark==="/"?1:0,
       gameFinished:next.done,score:summary.score,
     });
     if(next.done){
@@ -118,7 +196,10 @@ export function StrikeZone({blocked,onRoll,onGameOver}:{
     }
   }
   function start(players:number){
+    if(blocked) return;
     setMatch(newMatch(players));setShot(initial);setLast(null);setReset(false);
+    setStarted(true);
+    setUndo(null);setPowerRolls(0);boosts.newRun();
     setResult("Aim just off center for a strike");
     gameRef.current+=1;setSaveStatus("");
   }
@@ -136,16 +217,23 @@ export function StrikeZone({blocked,onRoll,onGameOver}:{
     return ()=>window.removeEventListener("keydown",key);
   });
 
-  const outcome=scores.length===1? scores[0]+" / 300":scores[0]===scores[1]?"Tie game":"Player "+(scores[0]>scores[1]?1:2)+" wins";
+  // First Space starts solo. On the Game over screen it keeps the same number of players.
+  useSpacebarStartReplay(!duel&&(waitingToStart||match.done)&&!turn&&!reset,()=>start(match.cards.length),blocked);
+
+  const name=(p:number)=>duel?(p===duel.seat?"You":"Rival"):"Player "+(p+1);
+  const outcome=scores.length===1? scores[0]+" / 300":scores[0]===scores[1]?"Tie game":name(scores[0]>scores[1]?0:1)+" wins";
+  const playerLabel=duel?name(match.player):`P${match.player+1}`;
+  const stageLabel=waitingToStart?"Ready to bowl":turn?.replay?"REPLAY":match.done?"FINAL":
+    `${playerLabel}   ·   Frame ${card.length}   ·   Ball ${frame.length+1}`;
   return <GameFrame game="bowling" gap={14}>
-    <View nativeID="bowling-board" style={styles.section}>
+    {!waitingToStart&&<View nativeID="bowling-board" style={styles.section}>
     {match.cards.map((c,p)=>{
       const values=totals(c);
       return <View key={p} style={styles.board}>
         <View pointerEvents="none" style={styles.boardSheen}/>
         <View style={styles.row}>
-          <Text style={styles.txt}>{!match.done&&match.player===p?"▶  ":""}Player {p+1}   ·   {scores[p]}</Text>
-          <Text style={styles.gold}>{p===0?"Best  "+best:""}</Text>
+          <Text style={styles.txt}>{!match.done&&match.player===p?"▶  ":""}{name(p)}   ·   {scores[p]}</Text>
+          <Text style={styles.gold}>{!duel&&p===0?"Best  "+best:""}</Text>
         </View>
         <View style={{flexDirection:"row"}}>
           {Array.from({length:10},(_,i)=><View key={i} style={[styles.cell,{flex:i===9?1.65:1},!match.done&&match.player===p&&i===c.length-1&&styles.active]}>
@@ -156,38 +244,37 @@ export function StrikeZone({blocked,onRoll,onGameOver}:{
         </View>
       </View>;
     })}
-    </View>
-    <View nativeID="bowling-stage" style={[styles.stage,{height:Math.max(205,Math.min(500,height*.46,(width-40)*.8))}]}>
-      <StagePoster source={require("../../assets/arena/strike-zone.jpg")} /><Canvas shadows="percentage" camera={{position:[0,2.36,78.3],near:.07,far:125,fov:34}} gl={{antialias:true,alpha:false}} style={{backgroundColor:"#0b0a1c",opacity:0,zIndex:1,position:"relative"}} onCreated={({gl})=>{gl.debug.checkShaderErrors=false;gl.setClearColor("#0b0a1c",1)}}>
+    </View>}
+    <View nativeID="bowling-stage" onLayout={e=>{const {width:w,height:h}=e.nativeEvent.layout;setStage({width:w-6,height:h-6});}} style={[styles.stage,{height:Math.max(205,Math.min(500,height*.46,(width-40)*.8))}]}>
+      <StagePoster source={require("../../assets/arena/strike-zone.jpg")} /><Canvas {...quality} camera={{position:[0,2.36,78.3],near:.07,far:125,fov:34}} gl={{antialias:true,alpha:false}} style={{backgroundColor:"#0b0a1c",opacity:0,zIndex:1,position:"relative"}} onCreated={({gl})=>{gl.debug.checkShaderErrors=false;gl.setClearColor("#0b0a1c",1)}}>
         <Lane shot={shot} rack={match.rack} roll={turn?.roll??null} replay={!!turn?.replay}
-          color={turn?.color??colors[color]} angle={angle} onFinish={finish}
+          color={turn?.color??colors[color]} angle={angle} paused={pauseMotion} onFinish={finish}
           onHit={()=>{if(sound&&turn)audio.hit(turn.roll.contacts.length);}}/>
       <WarmShaders /></Canvas>
-      <View pointerEvents="none" style={styles.overlay}>
-        <Text style={styles.chip}>{turn?.replay?"REPLAY":match.done?"FINAL":"P"+(match.player+1)+"   ·   Frame "+card.length+"   ·   Ball "+(frame.length+1)}</Text>
-        <Text accessibilityLiveRegion="polite" style={styles.chip}>{turn?"":match.done?outcome:result}</Text>
+      <View pointerEvents="none" style={[styles.overlay,{right:compactCamera?112:180}]} {...({dataSet:{laneStatus:""}} as object)}>
+        <Text style={styles.chip}>{stageLabel}</Text>
+        <StageNote text={waitingToStart||turn||duel&&match.done?"":match.done?outcome:result} style={styles.chip}/>
       </View>
       <View pointerEvents="none" style={styles.stageRim}/>
+      <CameraMenu angle={angle} onChange={setAngle} stage={stage} compact={compactCamera} blocked={blocked}/>
       <MaximizeButton />
     </View>
     <View nativeID="bowling-controls" style={styles.section}>
-    {match.done&&!turn?<View nativeID="bowling-gameover" style={styles.gameOver}>
+    {!duel&&match.done&&!turn?<View nativeID="bowling-gameover" style={styles.gameOver}>
       <Text style={styles.gameOverTitle}>Game over</Text>
       <Text style={styles.copy}>{match.cards.length===1?scores[0]+" of 300 points":outcome+" · "+scores.join(" – ")}</Text>
       <Text style={styles.gold}>{saveStatus}</Text>
     </View>:null}
-    <View nativeID="bowling-cameras" style={[styles.cameras,width<440&&{flexWrap:"wrap"}]}>
-      {angles.map(option=><Pressable key={option} accessibilityRole="button"
-        accessibilityLabel={option+" camera"} accessibilityState={{selected:angle===option}}
-        style={[styles.camera,width<440&&{minWidth:"25%"},angle===option&&styles.selectedCamera]} onPress={()=>setAngle(option)}>
-        <Text style={[styles.cameraLabel,angle===option&&{color:"#19132a"}]}>{option}</Text>
-      </Pressable>)}
-    </View>
-    {reset||match.done?<View nativeID="bowling-newgame" style={styles.row}>
-      <Button title="Solo" disabled={!!turn} action={()=>start(1)} primary/>
-      <Button title="2 players" disabled={!!turn} action={()=>start(2)} primary/>
+    {choosingMatch&&<View nativeID="bowling-newgame" style={styles.row}>
+      <Button title={waitingToStart?"Start game":"Solo"} disabled={blocked||!!turn} action={()=>start(1)} primary/>
+      <Button title="2 players" disabled={blocked||!!turn} action={()=>start(2)} primary/>
       {reset&&<Button title="Cancel" action={()=>setReset(false)}/>}
-    </View>:<>
+    </View>}
+    {!duel&&!choosingMatch&&match.cards.length===1?<BoostBar boosts={boosts} blocked={blocked} controls={{
+      retry_shot:{ready:!!undo&&!turn,apply:()=>{if(!undo)return;setMatch(undo.match);setLast(undo.last);setResult(undo.result);setShot(initial);setUndo(null);}},
+      power_boost:{ready:!turn,active:powerRolls,apply:()=>setPowerRolls(2)},
+    }}/>:null}
+    {!choosingMatch&&<>
       <View nativeID="bowling-settings" style={styles.row}>
         {controls.map(([key,label,step,max])=><View key={key} style={{flex:1,gap:4}}>
           <Text style={styles.small}>{label}</Text>
@@ -200,15 +287,15 @@ export function StrikeZone({blocked,onRoll,onGameOver}:{
         </View>)}
       </View>
       <View nativeID="bowling-roll" style={styles.row}>
-        <Button title={turn?"Rolling…":"Roll ball"} primary action={()=>launch()} disabled={locked}/>
+        <Button title={turn?"Rolling…":submitted===applied?"Sending…":!mine?"Rival’s turn":"Roll ball"} primary action={()=>launch()} disabled={locked}/>
         <Button title="Reset aim" action={()=>setShot(initial)} disabled={locked}/>
       </View>
     </>}
-    <View nativeID="bowling-replay" style={styles.row}>
+    {!duel&&!waitingToStart&&<View nativeID="bowling-replay" style={styles.row}>
       <Button title="Replay" action={()=>launch(true)} disabled={!last||!!turn||reset}/>
       <Button title={last?"New game":match.cards.length===1?"2 players":"Solo"} disabled={!!turn||reset}
         action={()=>last?setReset(true):start(match.cards.length===1?2:1)}/>
-    </View>
+    </View>}
     <View nativeID="bowling-ball" style={styles.row}>
       <Button title={"Ball · "+["Violet","Ocean","Cherry"][color]} action={()=>setColor((color+1)%3)} disabled={!!turn}/>
       {Platform.OS==="web"&&<Button title={sound?"Sound on":"Sound off"} action={()=>{if(sound)audio.close();setSound(!sound);}}/>}
@@ -247,17 +334,11 @@ const styles=StyleSheet.create({
     boxShadow:"0 0 0 1px rgba(255,214,150,0.55), 0 0 12px rgba(150,110,255,0.45)"},
   frame:{fontSize:10,color:"#ffce84",fontWeight:"800"},
   mark:{fontSize:11,fontWeight:"800",color:"#fff"},
-  cameras:{flexDirection:"row",backgroundColor:"#1d1730",padding:4,borderRadius:14,borderWidth:1,borderColor:"rgba(185,154,255,0.28)",
-    backgroundImage:"linear-gradient(180deg, #2a2140 0%, #1b1530 100%)",boxShadow:"inset 0 2px 6px rgba(0,0,0,0.45)"},
-  camera:{flex:1,alignItems:"center",justifyContent:"center",minHeight:40,borderRadius:10},
-  selectedCamera:{backgroundColor:"#82e5ed",backgroundImage:"linear-gradient(180deg, #b6f6fa 0%, #7fe0ea 55%, #55c6d4 100%)",
-    boxShadow:"0 2px 10px rgba(110,230,240,0.45), inset 0 1px 0 rgba(255,255,255,0.6)"},
-  cameraLabel:{color:"#e5ddfa",fontSize:12,fontWeight:"800",letterSpacing:.3},
-  stage:{overflow:"hidden",borderRadius:16,backgroundColor:"#161326",borderColor:"rgba(255,206,132,0.5)",borderWidth:1,
+  stage:{...gameStageFrame,backgroundColor:"#161326",
     boxShadow:"0 14px 36px rgba(0,0,0,0.5), 0 0 0 1px rgba(120,80,200,0.25)"},
   stageRim:{position:"absolute",top:0,left:0,right:0,bottom:0,borderRadius:16,borderWidth:1,borderColor:"rgba(255,255,255,0.06)",
     boxShadow:"inset 0 0 60px rgba(5,3,16,0.55), inset 0 1px 0 rgba(255,226,168,0.25)"},
-  overlay:{position:"absolute",top:8,left:8,right:56,flexDirection:"row",justifyContent:"space-between",flexWrap:"wrap",gap:3},
+  overlay:{position:"absolute",zIndex:2,top:8,left:8,flexDirection:"row",justifyContent:"space-between",flexWrap:"wrap",gap:3},
   chip:{backgroundColor:"rgba(14,10,30,0.78)",color:"#ffebc7",fontSize:12,fontWeight:"800",paddingVertical:6,paddingHorizontal:9,borderRadius:999,
     borderWidth:1,borderColor:"rgba(255,206,132,0.35)",overflow:"hidden"},
 });

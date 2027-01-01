@@ -13,6 +13,9 @@ ARG VERCEL_GIT_COMMIT_SHA
 ARG VERCEL_DEPLOYMENT_ID
 RUN --mount=type=bind,target=/source ARENA_BUILD_SOURCE=/source npm run build
 
+# FastAPI serves gzip sidecars. The shared build already verified the model packs.
+RUN node tools/precompress.mjs
+
 FROM python:3.12-slim
 WORKDIR /app
 COPY backend/requirements.txt ./backend/requirements.txt

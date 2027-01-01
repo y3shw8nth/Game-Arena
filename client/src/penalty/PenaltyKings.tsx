@@ -1,9 +1,13 @@
+import { PanelBackdrop } from "../PanelHeader";
 import { StagePoster } from "../StagePoster";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import React, { useEffect, useRef, useState } from "react";
-import { Image, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View, type GestureResponderEvent } from "react-native";
-import { GameFrame, MaximizeButton } from "../GameFrame";
-import { KICKS, newDraw, newGame, pathLocked, newInput, lockPower, start, POWER_MIN, POWER_MAX, SWEET_HIGH, SWEET_LOW, type Game, type GameEvent } from "./game";
+import { Modal, Platform, Pressable, StyleSheet, Text, useWindowDimensions, View, type GestureResponderEvent } from "react-native";
+import { GameFrame, MaximizeButton, gameStageFrame } from "../GameFrame";
+import { useDuel, type ArenaDuel } from "../club/arenaDuel";
+import { BoostBar } from "../boosts/BoostBar";
+import { useBoosts } from "../boosts/useBoosts";
+import { canRetryKick, retryKick, KICKS, duelGoals, duelShot, replayDuelKick, startDuel, newDraw, newGame, pathLocked, newInput, lockPower, start, POWER_MIN, POWER_MAX, SWEET_HIGH, SWEET_LOW, type Game, type GameEvent } from "./game";
 import Svg, { Defs, G, LinearGradient, Path, Rect, Stop, Text as SvgText } from "react-native-svg";
 import { effects } from "./sound";
 import { PenaltyStage } from "./Stage";
@@ -20,6 +24,13 @@ import {
   type PenaltyLeaderboardEntry,
 } from "./penaltyApi";
 import type { DailyChallenge, WalletState } from "../wallet";
+import { useSpacebarStartReplay } from "../useSpacebarStartReplay";
+import { useGameSession, useGameSessionVisible } from "../gameSessionContext";
+
+const ZONES = ["Low left", "Low middle", "Low right", "High left", "High middle", "High right"];
+function shootingTurn(match: ArenaDuel | null, kick: number, sending: boolean) {
+  return !match || (match.live && match.seat === kick % 2 && match.events.length === kick * 2 + 1 && !sending);
+}
 
 const BEST_KEY = "penalty-kings-best";
 
@@ -76,6 +87,13 @@ export function PenaltyKings({
   onSettings: () => void;
   onHowToPlay: () => void;
 }) {
+  const duel = useDuel("penalty");
+  const visible = useGameSessionVisible();
+  // Web pointer and keyboard listeners outlive individual turns.
+  const duelRef = useRef(duel);
+  const pending = useRef<number | null>(null);
+  const [submitted, setSubmitted] = useState<{ room: string; index: number } | null>(null);
+  const sending = !!duel && submitted?.room === duel.room && submitted.index === duel.events.length;
   const gameRef = useRef<Game>(newGame());
   const inputRef = useRef(newInput());
   const soundRef = useRef(effects());
@@ -86,8 +104,6 @@ export function PenaltyKings({
   const [newBest, setNewBest] = useState(false);
   const bestRef = useRef(0);
   const blockedRef = useRef(blocked);
-  blockedRef.current = blocked;
-  const size = useRef({ width: 1, height: 1 });
   // Leaderboard and daily challenges, kept inside Penalty Kings.
   const identity = useRef<Promise<PenaltyIdentity> | null>(null);
   const [boardOpen, setBoardOpen] = useState(false);
@@ -95,13 +111,16 @@ export function PenaltyKings({
   const [boardLoading, setBoardLoading] = useState(false);
   const [boardError, setBoardError] = useState(false);
   const [challengesOpen, setChallengesOpen] = useState(false);
+  const boosts = useBoosts("penalty_kings");
+  // Re-renders the bar after a boost changes the game without changing the HUD.
+  const [, setSweet] = useState(0);
+  const held = blocked || boardOpen || challengesOpen || !!duel?.pauseState || !!boosts.pending;
   const [challenges, setChallenges] = useState<DailyChallenge[]>([]);
   const [challengesLoading, setChallengesLoading] = useState(false);
   const [challengesError, setChallengesError] = useState(false);
   const [saveStatus, setSaveStatus] = useState("");
   const [notice, setNotice] = useState("");
   const nameRef = useRef(name);
-  nameRef.current = name;
   function who() {
     if (!identity.current) identity.current = loadPenaltyIdentity();
     return identity.current;
@@ -169,12 +188,29 @@ export function PenaltyKings({
       setSaveStatus("Could not save score. You can still play again.");
     }
   }
-  blockedRef.current = blocked || boardOpen || challengesOpen;
-  const { width } = useWindowDimensions();
-  const small = width < 640;
+  useEffect(() => {
+    blockedRef.current = held;
+    nameRef.current = name;
+    duelRef.current = duel;
+  }, [held, name, duel]);
+  const { width, height } = useWindowDimensions();
+  const small = width < 640 || (Platform.OS === "web" && height <= 500);
 
   const game = gameRef.current;
   const input = inputRef.current;
+
+  // ---------- Draw your shot ----------
+  const drawStroke = useRef<{ x: number; y: number }[]>([]);
+  const [nudge, setNudge] = useState(false);
+  const [size, setSize] = useState({ width: 1, height: 1 });
+  const compactStage = small && size.height < 400;
+  // The play area can be narrower than the screen. Keep all ten markers clear of Maximize.
+  const narrowHud = size.width < 370;
+  const panel = narrowHud ? [styles.panel, styles.panelNarrow] : styles.panel;
+  const label = narrowHud ? [styles.hudLabel, styles.hudLabelNarrow] : styles.hudLabel;
+  const [sketch, setSketch] = useState<{ x: number; y: number }[]>([]);
+  const drawMode = hud.draw as "off" | "drawing" | "locked";
+  const drawReady = hud.drawReady;
 
   function refresh() {
     const next = snapshot(gameRef.current);
@@ -184,9 +220,58 @@ export function PenaltyKings({
     setHud(next);
   }
 
+  useEffect(() => {
+    if (duel && !blocked) duel.ready();
+  }, [duel, blocked]);
+
+  function onFrame() {
+    // Advance the replay on the scene clock. The previous kick must settle
+    // before the next revealed pair can start, even after a slow connection.
+    if (duel?.live) {
+      if (game.duelRoom !== duel.room) {
+        startDuel(game, duel.room, duel.events);
+        if (game.results.length) duel.progress(duelGoals(game.results, duel.seat), false);
+        setBanner(null);
+        soundRef.current.whistle();
+      }
+      if (replayDuelKick(game, duel.events)) {
+        Object.assign(input, newInput());
+        drawStroke.current = [];
+        setSketch([]);
+      }
+    } else if (!duel && game.duelRoom) {
+      Object.assign(game, newGame());
+      Object.assign(input, newInput());
+    }
+    refresh();
+  }
+
+  // The shared transport resends the same move until its index is acknowledged.
+  useEffect(() => {
+    if (!sending) pending.current = null;
+  }, [sending, duel?.events.length, duel?.room]);
+
+  function submitMove(index: number, data: number[]) {
+    const match = duelRef.current;
+    if (!match?.live || blockedRef.current || match.events.length !== index || pending.current !== null) return;
+    soundRef.current.unlock();
+    pending.current = index;
+    setSubmitted({ room: match.room, index });
+    match.play(data);
+    blur();
+  }
+
+  function canDraw() {
+    const match = duelRef.current;
+    const kick = gameRef.current.results.length;
+    return shootingTurn(match, kick, pending.current !== null);
+  }
+
   function begin() {
+    if (duelRef.current) return;
     soundRef.current.unlock();
     start(game);
+    boosts.newRun();
     drawStroke.current = [];
     setSketch([]);
     soundRef.current.whistle();
@@ -200,10 +285,15 @@ export function PenaltyKings({
 
   // One tap or press locks the sweeping power needle and strikes the ball. No holding.
   function tapShoot() {
-    if (blockedRef.current) return;
+    if (blockedRef.current || !canDraw()) return;
     const g = gameRef.current;
     if ((g.phase === "aim" || g.phase === "charging") && !pathLocked(g)) {
       setNudge(true);
+      return;
+    }
+    if (duelRef.current) {
+      const move = duelShot(g);
+      if (move) submitMove(g.results.length * 2 + 1, move);
       return;
     }
     soundRef.current.unlock();
@@ -211,12 +301,36 @@ export function PenaltyKings({
     blur();
   }
 
+  const shootFromKeyboard = useRef(tapShoot);
+  useEffect(() => {
+    shootFromKeyboard.current = tapShoot;
+  });
+
   function onEvents(events: GameEvent[]) {
     for (const event of events) {
-      if (event.type === "kick") soundRef.current.kick(event.power);
+      if (event.type === "kick") {
+        soundRef.current.kick(event.power);
+        drawStroke.current = [];
+        setSketch([]);
+        setBanner(null);
+      }
       if (event.type === "result") {
         const { outcome, crown } = event.shot;
         soundRef.current[outcome === "goal" ? "goal" : outcome === "saved" ? "saved" : outcome === "post" ? "post" : "miss"]();
+        const match = duelRef.current;
+        if (match || game.duelRoom) {
+          if (match && match.room === game.duelRoom) {
+            const shooting = (game.results.length - 1) % 2 === match.seat;
+            const goal = outcome === "goal";
+            setBanner({
+              title: goal ? "GOAL!" : bannerFor(event).title,
+              good: goal === shooting,
+              detail: shooting ? "Your kick" : "Opponent’s kick",
+            });
+            match.progress(duelGoals(game.results, match.seat), event.final);
+          }
+          continue;
+        }
         setBanner(bannerFor(event));
         void reportKick({
           goals: outcome === "goal" ? 1 : 0,
@@ -239,13 +353,8 @@ export function PenaltyKings({
     }
   }
 
-  // The banner clears when the next kick is ready.
   useEffect(() => {
-    if (hud.phase === "aim") setBanner(null);
-  }, [hud.phase]);
-
-  useEffect(() => {
-    void refreshChallenges();
+    if (!duelRef.current) void refreshChallenges();
   }, []);
 
   useEffect(() => {
@@ -277,20 +386,20 @@ export function PenaltyKings({
         inputRef.current[direction] = true;
       } else if (event.code === "Space") {
         event.preventDefault();
-        if (!event.repeat) tapShoot();
+        if (!event.repeat) shootFromKeyboard.current();
       }
     };
     const onUp = (event: KeyboardEvent) => {
       const direction = keys[event.code];
       if (direction) inputRef.current[direction] = false;
-      if (event.code === "Space" && !typing(event)) event.preventDefault();
+      if (event.code === "Space" && !blockedRef.current && !typing(event)) event.preventDefault();
     };
 
     // Draw-only: drag on the pitch to draw the shot, then tap Space or SHOOT to lock the sweeping power in the green.
     const stage = document.getElementById("penalty-stage");
     const onCanvas = (event: PointerEvent) => (event.target as HTMLElement).tagName === "CANVAS";
     const move = (event: PointerEvent) => {
-      if (sketching) {
+      if (!blockedRef.current && sketching === event.pointerId) {
         const p = local(event);
         const last = drawStroke.current[drawStroke.current.length - 1];
         if (!last || Math.hypot(p.x - last.x, p.y - last.y) >= 2) {
@@ -306,13 +415,13 @@ export function PenaltyKings({
       const box = stage!.getBoundingClientRect();
       return { x: event.clientX - box.left, y: event.clientY - box.top };
     };
-    let sketching = false;
+    let sketching: number | null = null;
     const press = (event: PointerEvent) => {
       // Drawing is the only way to shoot: every press on the pitch starts a stroke,
       // and a new stroke replaces a path that was already locked in.
       if (event.pointerType === "mouse" && event.button !== 0) return;
       if ((event.target as HTMLElement).closest?.('[role="button"]')) return;
-      if (!onCanvas(event)) return;
+      if (sketching !== null || !onCanvas(event) || blockedRef.current || !canDraw()) return;
       const g = gameRef.current;
       if (g.phase !== "aim" && g.phase !== "charging") return;
       event.preventDefault();
@@ -321,15 +430,16 @@ export function PenaltyKings({
         g.phase = "aim";
         g.power = POWER_MIN;
       }
-      sketching = true;
+      setNudge(false);
+      sketching = event.pointerId;
       drawStroke.current = [local(event)];
       inputRef.current.stroke = [...drawStroke.current];
       inputRef.current.drawnStroke = null;
       setSketch([]);
     };
     const lift = (event: PointerEvent) => {
-      if (sketching) {
-        sketching = false;
+      if (sketching === event.pointerId) {
+        sketching = null;
         const stroke = [...drawStroke.current, local(event)];
         inputRef.current.drawnStroke = stroke;
         inputRef.current.stroke = null;
@@ -337,56 +447,46 @@ export function PenaltyKings({
         return;
       }
     };
+    const cancel = (event?: PointerEvent) => {
+      if (sketching === null || (event && event.pointerId !== sketching)) return;
+      sketching = null;
+      gameRef.current.draw.stroke = [];
+      drawStroke.current = [];
+      inputRef.current.stroke = null;
+      inputRef.current.drawnStroke = null;
+      setSketch([]);
+    };
     const clear = () => {
+      cancel();
       const i = inputRef.current;
       i.left = i.right = i.up = i.down = false;
     };
     window.addEventListener("keydown", onDown);
     window.addEventListener("keyup", onUp);
     window.addEventListener("blur", clear);
-    stage?.addEventListener("pointermove", move);
     stage?.addEventListener("pointerdown", press);
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", lift);
-    window.addEventListener("pointercancel", lift);
+    window.addEventListener("pointercancel", cancel);
     return () => {
       window.removeEventListener("keydown", onDown);
       window.removeEventListener("keyup", onUp);
       window.removeEventListener("blur", clear);
-      stage?.removeEventListener("pointermove", move);
       window.removeEventListener("pointermove", move);
       stage?.removeEventListener("pointerdown", press);
       window.removeEventListener("pointerup", lift);
-      window.removeEventListener("pointercancel", lift);
+      window.removeEventListener("pointercancel", cancel);
     };
   }, []);
 
-  // ---------- Draw your shot ----------
-  const drawStroke = useRef<{ x: number; y: number }[]>([]);
-  const [nudge, setNudge] = useState(false);
-  const [stageH, setStageH] = useState(0);
-  const compactStage = small && stageH > 0 && stageH < 400;
-  const [sketch, setSketch] = useState<{ x: number; y: number }[]>([]);
-  const drawMode = hud.draw as "off" | "drawing" | "locked";
-  const drawReady = hud.drawReady;
-  // A new kick starts ready to draw: drop the previous stroke's sketch.
-  const kickKey = hud.phase + "|" + hud.results;
-  useEffect(() => {
-    if (hud.phase === "aim" && gameRef.current.draw.mode === "drawing" && gameRef.current.draw.stroke.length === 0) {
-      drawStroke.current = [];
-      setSketch([]);
-    }
-  }, [kickKey]);
   useEffect(() => {
     if (!nudge) return;
     const timer = setTimeout(() => setNudge(false), 1800);
     return () => clearTimeout(timer);
   }, [nudge]);
-  useEffect(() => {
-    if (drawReady) setNudge(false);
-  }, [drawReady]);
 
   function redraw() {
+    if (!canDraw()) return;
     const g = gameRef.current;
     if (g.phase !== "aim" && g.phase !== "charging") return;
     g.draw = newDraw();
@@ -402,12 +502,23 @@ export function PenaltyKings({
 
   function touchAim(event: GestureResponderEvent) {
     const { locationX, locationY } = event.nativeEvent;
-    input.pointer = { x: (locationX / size.current.width) * 2 - 1, y: 1 - (locationY / size.current.height) * 2 };
+    input.pointer = { x: (locationX / size.width) * 2 - 1, y: 1 - (locationY / size.height) * 2 };
   }
 
   const results = hud.results ? hud.results.split(",") : [];
+  // Space starts the shootout from the ready card and plays again after full time.
+  useSpacebarStartReplay(!duel && (hud.phase === "ready" || hud.phase === "over"), begin, blocked || boardOpen || challengesOpen);
+
   const playing = hud.phase !== "ready" && hud.phase !== "over";
-  const canShoot = hud.phase === "aim" || hud.phase === "charging";
+  useGameSession(duel ? (duel.live ? "online" : "idle") : playing ? "solo" : "idle", {
+    summarize: () => `${game.score} points · Kick ${Math.min(KICKS, game.results.length + 1)} of ${KICKS}`,
+  });
+  const aiming = hud.phase === "aim" || hud.phase === "charging";
+  const canShoot = aiming && shootingTurn(duel, results.length, sending);
+  const striker = duel?.seat === results.length % 2;
+  const diveIndex = results.length * 2;
+  const chooseDive = duel?.live && !striker && duel.events.length === diveIndex && !sending;
+  const chosenZone = duel?.events[diveIndex]?.data[0];
 
   return (
     <View style={styles.wrap}>
@@ -421,13 +532,12 @@ export function PenaltyKings({
         onSettings={onSettings}
         onHowToPlay={onHowToPlay}
       />
-      <PenaltyChallenges open={challengesOpen} challenges={challenges} loading={challengesLoading} error={challengesError} onClose={() => setChallengesOpen(false)} />
-      {boardOpen ? (
+      <PenaltyChallenges open={visible && challengesOpen} challenges={challenges} loading={challengesLoading} error={challengesError} onClose={() => setChallengesOpen(false)} />
+      {visible && boardOpen ? (
         <Modal visible transparent animationType="fade" onRequestClose={() => setBoardOpen(false)}>
           <View style={styles.backdrop}>
-            <ScrollView style={{ width: "100%", maxWidth: 560, maxHeight: "90%" }} contentContainerStyle={{ flexGrow: 1, justifyContent: "center" }}>
-              <PenaltyLeaderboard entries={board} loading={boardLoading} error={boardError} onBack={() => setBoardOpen(false)} />
-            </ScrollView>
+            <PanelBackdrop onClose={() => setBoardOpen(false)} />
+            <PenaltyLeaderboard entries={board} loading={boardLoading} error={boardError} onBack={() => setBoardOpen(false)} />
           </View>
         </Modal>
       ) : null}
@@ -438,13 +548,13 @@ export function PenaltyKings({
             style={[styles.stage, small && styles.stageTall]}
             accessibilityLabel="3D penalty shootout"
             onLayout={(event) => {
-              size.current = event.nativeEvent.layout;
-              setStageH(event.nativeEvent.layout.height);
+              const { width, height } = event.nativeEvent.layout;
+              setSize(previous => previous.width === width && previous.height === height ? previous : { width, height });
             }}
           >
             <View style={StyleSheet.absoluteFill}>
               <StagePoster source={require("../../assets/arena/penalty-kings.jpg")} />
-              <PenaltyStage game={game} input={input} paused={blocked} onEvents={onEvents} onFrame={refresh} />
+              <PenaltyStage game={game} input={input} paused={held} onEvents={onEvents} onFrame={onFrame} />
             </View>
             {Platform.OS !== "web" ? (
               <View
@@ -457,26 +567,26 @@ export function PenaltyKings({
 
             {playing ? (
               <View style={styles.hud} pointerEvents="none">
-                <View style={styles.panel}>
-                  <Text style={styles.hudLabel}>SCORE</Text>
-                  <Text style={[styles.score, small && styles.scoreSmall]}>{hud.score}</Text>
+                <View style={panel}>
+                  <Text style={label}>{duel ? "YOU" : "SCORE"}</Text>
+                  <Text style={[styles.score, (small || narrowHud) && styles.scoreSmall]}>{duel ? duelGoals(results, duel.seat) : hud.score}</Text>
                 </View>
-                <View style={[styles.panel, styles.center]}>
-                  <Text style={styles.hudLabel}>
+                <View style={[panel, styles.center]}>
+                  <Text style={label}>
                     KICK {Math.min(KICKS, results.length + (hud.phase === "result" ? 0 : 1))} OF {KICKS}
                   </Text>
-                  <View style={styles.dots}>
+                  <View style={[styles.dots, narrowHud && styles.dotsNarrow]}>
                     {Array.from({ length: KICKS }, (_, i) => (
                       <View
                         key={i}
-                        style={[styles.dot, small && styles.dotSmall, results[i] === "goal" && styles.dotGoal, results[i] && results[i] !== "goal" ? styles.dotMiss : null]}
+                        style={[styles.dot, (small || narrowHud) && styles.dotSmall, results[i] === "goal" && styles.dotGoal, results[i] && results[i] !== "goal" ? styles.dotMiss : null]}
                       />
                     ))}
                   </View>
                 </View>
-                <View style={[styles.panel, styles.right]}>
-                  <Text style={styles.hudLabel}>STREAK</Text>
-                  <Text style={[styles.streak, small && styles.scoreSmall]}>×{hud.streak}</Text>
+                <View style={[panel, styles.right]}>
+                  <Text style={label}>{duel ? "RIVAL" : "STREAK"}</Text>
+                  <Text style={[styles.streak, (small || narrowHud) && styles.scoreSmall]}>{duel ? duelGoals(results, 1 - duel.seat) : `×${hud.streak}`}</Text>
                 </View>
               </View>
             ) : null}
@@ -488,7 +598,7 @@ export function PenaltyKings({
               </View>
             ) : null}
 
-            {drawMode === "drawing" && sketch.length > 1 && canShoot ? <SketchOverlay points={sketch} width={size.current.width} height={size.current.height} /> : null}
+            {drawMode === "drawing" && sketch.length > 1 && canShoot ? <SketchOverlay points={sketch} width={size.width} height={size.height} /> : null}
 
             {playing && canShoot ? (
               <View style={[styles.drawPrompt, small && styles.drawPromptSmall, compactStage && styles.drawPromptCompact]} pointerEvents="none">
@@ -502,9 +612,41 @@ export function PenaltyKings({
               </View>
             ) : null}
 
-            {playing ? <PowerBar power={hud.power / 100} live={hud.phase === "charging"} locked={hud.phase !== "aim" && hud.phase !== "charging"} small={small} compact={compactStage} /> : null}
+            {duel?.live && aiming && !canShoot ? (
+              <View style={styles.duelDock} pointerEvents="box-none">
+                <View style={styles.duelCard}>
+                  {chooseDive ? (
+                    <>
+                      <Text style={styles.duelTitle}>YOU’RE IN GOAL · PICK A DIVE</Text>
+                      {[3, 0].map(row => (
+                        <View key={row} style={styles.zoneRow}>
+                          {[row, row + 1, row + 2].map(zone => (
+                            <Pressable
+                              key={zone}
+                              accessibilityRole="button"
+                              accessibilityLabel={"Dive " + ZONES[zone].toLowerCase()}
+                              style={({ pressed }) => [styles.zone, pressed && styles.zonePressed]}
+                              onPress={() => submitMove(diveIndex, [zone])}
+                            >
+                              <Text style={styles.zoneLabel}>{ZONES[zone]}</Text>
+                            </Pressable>
+                          ))}
+                        </View>
+                      ))}
+                    </>
+                  ) : (
+                    <Text style={styles.duelTitle} accessibilityLiveRegion="polite">
+                      {sending ? "Locking in…" : striker ? "Your kick · Waiting for the keeper" :
+                        (ZONES[chosenZone ?? -1] ?? "Dive locked") + " · Waiting for the kick"}
+                    </Text>
+                  )}
+                </View>
+              </View>
+            ) : null}
 
-            {playing ? (
+            {playing && (!duel || canShoot) ? <PowerBar power={hud.power / 100} live={hud.phase === "charging"} locked={hud.phase !== "aim" && hud.phase !== "charging"} small={small} compact={compactStage} /> : null}
+
+            {playing && (!duel || canShoot) ? (
               <View style={[styles.controls, compactStage && styles.controlsCompact]} pointerEvents="box-none">
                 {canShoot && drawMode === "locked" ? (
                   <View style={[styles.drawTools, small && styles.drawToolsSmall]}>
@@ -534,7 +676,7 @@ export function PenaltyKings({
               </View>
             ) : null}
 
-            {hud.phase === "ready" ? (
+            {!duel && hud.phase === "ready" ? (
               <View style={styles.startDock} pointerEvents="box-none">
                 <View style={[styles.card, small && styles.cardSmall]}>
                   <Text style={[styles.title, small && styles.titleSmall]}>PENALTY KINGS</Text>
@@ -551,7 +693,7 @@ export function PenaltyKings({
                 </View>
               </View>
             ) : null}
-            {hud.phase === "over" ? (
+            {!duel && hud.phase === "over" ? (
               <View style={styles.overlay}>
                 <Text style={[styles.title, small && styles.titleSmall]}>{hud.goals >= 8 ? "PENALTY KING!" : "FULL TIME"}</Text>
                 <Text style={styles.finalScore}>{hud.score}</Text>
@@ -568,8 +710,15 @@ export function PenaltyKings({
           </View>
           <MaximizeButton />
         </View>
+        {!duel && playing ? (
+          <BoostBar boosts={boosts} blocked={blocked || boardOpen || challengesOpen} controls={{
+            retry_shot: { ready: canRetryKick(game), apply: () => { if (retryKick(game)) setBanner(null); } },
+            power_boost: { ready: true, active: game.sweetKicks, apply: () => { game.sweetKicks = 2; setSweet(value => value + 1); } },
+          }} />
+        ) : null}
         <Text style={styles.hint}>
-          1. Hold and drag on the pitch to draw a straight or curved line to the goal. 2. Watch the sweeping power bar and tap Space or SHOOT when the needle is in the green to bend the ball along your line. Too much power flies over; too little is easy to save.
+          {duel ? "Five kicks each. The keeper secretly picks a dive. As striker, draw your shot toward the goal and tap SHOOT in the green. Swap roles after every kick." :
+            "1. Hold and drag on the pitch to draw a straight or curved line to the goal. 2. Watch the sweeping power bar and tap Space or SHOOT when the needle is in the green to bend the ball along your line. Too much power flies over; too little is easy to save."}
         </Text>
       </GameFrame>
     </View>
@@ -678,13 +827,10 @@ function PowerBar({ power, live, locked, small, compact }: { power: number; live
 const styles = StyleSheet.create({
   wrap: { gap: 10 },
   stage: {
+    ...gameStageFrame,
     width: "100%",
     aspectRatio: 940 / 580,
     backgroundColor: "#041a14",
-    borderRadius: 16,
-    borderWidth: 3,
-    borderColor: "#d9a441",
-    overflow: "hidden",
     userSelect: "none",
     cursor: "pointer",
     boxShadow: "0 0 0 1px rgba(255, 207, 107, 0.25), 0 18px 48px rgba(0, 0, 0, 0.6), 0 0 36px rgba(40, 230, 140, 0.28)",
@@ -694,6 +840,9 @@ const styles = StyleSheet.create({
   // The right padding leaves the corner free for the maximize button.
   hud: { position: "absolute", top: 10, left: 10, right: 58, flexDirection: "row", justifyContent: "space-between", alignItems: "flex-start" },
   panel: { backgroundColor: "rgba(3, 20, 16, 0.72)", borderRadius: 10, paddingHorizontal: 10, paddingVertical: 5, borderWidth: 1, borderColor: "rgba(255, 207, 107, 0.4)" },
+  panelNarrow: { paddingHorizontal: 4 },
+  hudLabelNarrow: { fontSize: 10, letterSpacing: 1 },
+  dotsNarrow: { gap: 2 },
   center: { alignItems: "center", gap: 4 },
   right: { alignItems: "flex-end" },
   hudLabel: { color: "#ffd98a", fontSize: 11, fontWeight: "900", letterSpacing: 2, ...shadow },
@@ -711,6 +860,13 @@ const styles = StyleSheet.create({
   bannerSmall: { fontSize: 28 },
   bannerDetail: { color: "#ffffff", fontSize: 24, fontWeight: "900", ...shadow },
   bannerDetailSmall: { fontSize: 15 },
+  duelDock: { position: "absolute", bottom: 10, left: 8, right: 8, alignItems: "center" },
+  duelCard: { width: "100%", maxWidth: 354, gap: 5, padding: 8, backgroundColor: "rgba(3, 20, 16, 0.94)", borderRadius: 14, borderWidth: 1, borderColor: "#d9a441" },
+  duelTitle: { textAlign: "center", color: "#ffe3a3", fontSize: 13, fontWeight: "900", paddingVertical: 3 },
+  zoneRow: { flexDirection: "row", gap: 5 },
+  zone: { flex: 1, minHeight: 44, backgroundColor: "#10583f", borderColor: "#5bbb92", borderWidth: 1, borderRadius: 7, justifyContent: "center" },
+  zonePressed: { backgroundColor: "#16845f" },
+  zoneLabel: { color: "#ffffff", fontSize: 13, fontWeight: "800", textAlign: "center" },
   meterSpacer: { flex: 1 },
   controlsCompact: { right: 74 },
   drawPromptCompact: { right: 64 },

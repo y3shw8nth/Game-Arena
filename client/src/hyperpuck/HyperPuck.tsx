@@ -1,7 +1,10 @@
+import { join, leave, useQueues } from "../club/duel";
+import { walletHeaders } from "../wallet";
+import { PanelBackdrop, PanelHeader } from "../PanelHeader";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import React, { useEffect, useRef, useState } from "react";
 import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View, type GestureResponderEvent } from "react-native";
-import { GameFrame, MaximizeButton } from "../GameFrame";
+import { GameFrame, MaximizeButton, gameStageFrame } from "../GameFrame";
 import { GameTabs } from "../GameTabs";
 import { StagePoster } from "../StagePoster";
 import type { DailyChallenge, WalletState } from "../wallet";
@@ -9,18 +12,24 @@ import {
   loadChallenges, loadIdentity, loadLeaderboard, recordProgress, submitScore,
   type HyperPuckEntry, type HyperPuckIdentity, type HyperPuckReport,
 } from "./api";
+import { shouldResetTable } from "./autoEnter";
+import { announcedByOverlay } from "./autoEnter";
 import { DIFFICULTIES, WIN_GOALS, newGame, newInput, start, type Difficulty, type Game, type GameEvent } from "./game";
 import { HyperPuckChallenges, HyperPuckLeaderboard, HyperPuckNotice } from "./Panels";
 import { activeKeys, newSteer, reconcileLocalMallet, steerKeyDown, steerPointer } from "./controls";
 import { mirrorKeys, predictMallet, type OnlineEvent } from "./online";
 import {
   cancelQueue as storeCancel, getOnlineSession, interp as storeInterp, leaveMatch as storeLeave, resumeOnlineIfActive,
-  predicted as storePredicted, queueClock, seenEvents as storeSeen, sendOnlineInput, startQueue,
+  predicted as storePredicted, puckPredictor as storePuckPredictor, queueClock, seenEvents as storeSeen, sendOnlineInput,
   useOnlineSession,
 } from "./onlineStore";
 import { hyperPuckSounds } from "./sound";
 import { HyperPuckStage } from "./Stage";
 import type { Pointer } from "./World";
+import { useSpacebarStartReplay } from "../useSpacebarStartReplay";
+import { useGameSession, useGameSessionOwnsOnline, useGameSessionVisible } from "../gameSessionContext";
+import { BoostBar } from "../boosts/BoostBar";
+import { useBoosts } from "../boosts/useBoosts";
 
 const poster = require("../../assets/arena/hyper-puck.jpg") as number;
 const BEST_KEY = "hyper-puck-best";
@@ -74,10 +83,13 @@ export function HyperPuck({ blocked, onExit, name, onSettings, onFeedback, onBro
   const [challengesError, setChallengesError] = useState(false);
   const [notice, setNotice] = useState("");
   const [mode, setMode] = useState<"ai" | "online">("ai");
+  const visible = useGameSessionVisible();
+  const ownsOnline = useGameSessionOwnsOnline();
   const modeRef = useRef(mode);
   modeRef.current = mode;
+  const invitation = useQueues().find(q=>q.game==="hyper_puck");
   const session = useOnlineSession();
-  const onlinePhase = session.phase;
+  const onlinePhase = ownsOnline ? session.phase : "idle";
   const queueInfo = { position: session.position, waiting: session.waiting, since: session.since };
   const transport = session.transport;
   const onlineError = session.error;
@@ -93,11 +105,13 @@ export function HyperPuck({ blocked, onExit, name, onSettings, onFeedback, onBro
   const identity = useRef<Promise<HyperPuckIdentity> | null>(null);
   const nameRef = useRef(name);
   nameRef.current = name;
-  const paused = blocked || help || boardOpen || challengesOpen;
+  const sharedPause = ownsOnline && mode === "online" && Boolean(session.pauseState);
+  const boosts = useBoosts("hyper_puck");
+  const paused = blocked || help || boardOpen || challengesOpen || sharedPause || !!boosts.pending;
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
-  const { width } = useWindowDimensions();
-  const small = width < 640;
+  const { width, height } = useWindowDimensions();
+  const small = width < 640 || (Platform.OS === "web" && height <= 500);
 
   function who() {
     if (!identity.current) identity.current = loadIdentity();
@@ -156,7 +170,7 @@ export function HyperPuck({ blocked, onExit, name, onSettings, onFeedback, onBro
   // Start below any seq so returning from another game right as a match is found still shows the banner.
   const foundSeen = useRef(0);
   useEffect(() => {
-    if (session.foundSeq !== foundSeen.current) {
+    if (visible && session.foundSeq !== foundSeen.current) {
       foundSeen.current = session.foundSeq;
       setMode("online");
       // Close Hyper Puck's own panels so the live table is visible right away.
@@ -164,13 +178,13 @@ export function HyperPuck({ blocked, onExit, name, onSettings, onFeedback, onBro
       setHelp(false);
       setChallengesOpen(false);
       soundRef.current.unlock();
-      flash("MATCH FOUND!", "#7dffb0", "vs " + session.opponent, 2600);
+      if (!announcedByOverlay(session.matchId)) flash("MATCH FOUND!", "#7dffb0", "vs " + session.opponent, 2600);
     }
-  }, [session.foundSeq]);
+  }, [session.foundSeq, visible]);
 
   const overSeen = useRef(false);
   useEffect(() => {
-    if (onlinePhase === "over" && result && !overSeen.current) {
+    if (visible && onlinePhase === "over" && result && !overSeen.current) {
       overSeen.current = true;
       clearTimeout(bannerTimer.current);
       setBanner(null);
@@ -178,7 +192,15 @@ export function HyperPuck({ blocked, onExit, name, onSettings, onFeedback, onBro
       else soundRef.current.defeat();
     }
     if (onlinePhase !== "over") overSeen.current = false;
-  }, [onlinePhase, result]);
+  }, [onlinePhase, result, visible]);
+
+  // Find New Match, the queue badge and Cancel all leave the last online match on the table.
+  useEffect(() => {
+    if (!shouldResetTable(modeRef.current, onlinePhase, gameRef.current.phase)) return;
+    Object.assign(gameRef.current, newGame(level));
+    setBanner(null);
+    refresh();
+  }, [onlinePhase]);
 
   // Coming back from another game while queued or mid-match lands straight in Online 1v1.
   useEffect(() => {
@@ -187,18 +209,20 @@ export function HyperPuck({ blocked, onExit, name, onSettings, onFeedback, onBro
   }, []);
 
   useEffect(() => {
-    if (onlinePhase !== "idle" && mode !== "online") setMode("online");
-  }, [onlinePhase, mode]);
+    if (visible && (invitation || onlinePhase !== "idle") && mode !== "online") setMode("online");
+  }, [invitation, onlinePhase, mode, visible]);
 
   async function findMatch() {
     soundRef.current.unlock();
     setMode("online");
     blur();
     const id = await who();
-    await startQueue(id.apiBase, nameRef.current || "Guest");
+    if (getOnlineSession().phase === "over") storeCancel();
+    join(id.apiBase, "hyper_puck", walletHeaders(id.token,id.guestId), undefined, nameRef.current || "Guest");
   }
 
   function cancelQueue() {
+    leave("hyper_puck");
     storeCancel();
     blur();
   }
@@ -230,12 +254,16 @@ export function HyperPuck({ blocked, onExit, name, onSettings, onFeedback, onBro
     const events: GameEvent[] = [];
     if (!view) return events;
     const state = view.state;
+    const holding = Boolean(state.pause_state);
+    // The pause request can be acknowledged before the simulation owner publishes the
+    // frozen frame. Keep the displayed pose until that authoritative frame arrives.
+    if (getOnlineSession().pauseState && !holding) return events;
     const serverMe = state.mallets[seat - 1];
     if (!predicted.current) predicted.current = { x: serverMe.x, z: serverMe.z };
     // The local mallet is driven by the player's own input. Delayed server snapshots never
     // snap it back during play (that snap-back was the online mallet vibration).
-    let mine = predictMallet(predicted.current, input.target, keys, seat, dt);
-    mine = reconcileLocalMallet(mine, serverMe, state.phase);
+    const mine = holding ? serverMe
+      : reconcileLocalMallet(predictMallet(predicted.current, input.target, keys, seat, dt), serverMe, state.phase);
     predicted.current = mine;
     const them = view.mallets[2 - seat];
     const put = (body: { x: number; z: number; vx: number; vz: number }, src: { x: number; z: number; vx?: number; vz?: number }) => {
@@ -246,11 +274,15 @@ export function HyperPuck({ blocked, onExit, name, onSettings, onFeedback, onBro
     };
     put(seat === 1 ? game.player : game.ai, mine);
     put(seat === 1 ? game.ai : game.player, them);
-    put(game.puck, view.puck);
+    put(game.puck, holding ? view.puck : storePuckPredictor.update(view.puck, state, mine, seat, dt));
     game.phase = state.phase === "play" ? "play" : state.phase === "goal" ? "goal" : state.phase === "over" ? "over" : "faceoff";
     game.timer = state.timer;
     game.goals = state.goals[seat - 1];
     game.aiGoals = state.goals[2 - seat];
+    if (holding) {
+      seenEvents.current = Math.max(seenEvents.current, state.event_seq);
+      return events;
+    }
     // Keyboard steering: park the server target on our mallet so releasing the keys never
     // pulls the server mallet back to a stale pointer spot.
     const keyboard = steer.mode === "keys";
@@ -361,6 +393,7 @@ export function HyperPuck({ blocked, onExit, name, onSettings, onFeedback, onBro
     inputRef.current.target = null;
     pointerRef.current.moved = false;
     start(gameRef.current, level);
+    boosts.newRun();
     setNewBest(false);
     setSaveStatus("");
     setBonus(0);
@@ -403,6 +436,7 @@ export function HyperPuck({ blocked, onExit, name, onSettings, onFeedback, onBro
     const node = stageRef.current as unknown as HTMLElement | null;
     if (!node) return;
     const aim = (event: PointerEvent) => {
+      if (pausedRef.current) return;
       const box = node.getBoundingClientRect();
       if (!box.width || !box.height) return;
       // Last input wins: while the keyboard steers, ignore trackpad jitter under 4px.
@@ -457,7 +491,8 @@ export function HyperPuck({ blocked, onExit, name, onSettings, onFeedback, onBro
         }
         held.add(key);
         apply();
-      } else if ((key === " " || key === "enter") && modeRef.current === "ai" && (gameRef.current.phase === "ready" || gameRef.current.phase === "over")) {
+      } else if (key === "enter" && modeRef.current === "ai" && (gameRef.current.phase === "ready" || gameRef.current.phase === "over")) {
+        // Space on these screens is handled by useSpacebarStartReplay below.
         event.preventDefault();
         beginRef.current();
       }
@@ -476,10 +511,19 @@ export function HyperPuck({ blocked, onExit, name, onSettings, onFeedback, onBro
       window.removeEventListener("keydown", onDown);
       window.removeEventListener("keyup", onUp);
       window.removeEventListener("blur", clear);
+      clear();
     };
-  }, []);
+  }, [sharedPause]);
+
+  useEffect(() => {
+    if (!sharedPause) return;
+    Object.assign(inputRef.current, newInput());
+    Object.assign(steerRef.current, newSteer());
+    pointerRef.current.moved = false;
+  }, [sharedPause]);
 
   function drag(event: GestureResponderEvent) {
+    if (pausedRef.current) return;
     const { locationX, locationY } = event.nativeEvent;
     if (!steerPointer(steerRef.current, locationX, locationY)) return;
     inputRef.current.keys = { x: 0, z: 0 };
@@ -488,8 +532,25 @@ export function HyperPuck({ blocked, onExit, name, onSettings, onFeedback, onBro
     pointerRef.current.moved = true;
   }
 
+  // Space starts (Drop the puck / Queue) or replays (Play again / Find new match), vs AI and online.
+  const spaceStartsAi = mode === "ai" && (hud.phase === "ready" || hud.phase === "over");
+  const spaceQueuesOnline = mode === "online" && hud.phase === "ready" && (onlinePhase === "idle");
+  const spaceRematchOnline = mode === "online" && onlinePhase === "over" && Boolean(result);
+  useSpacebarStartReplay(
+    spaceStartsAi || spaceQueuesOnline || spaceRematchOnline,
+    () => {
+      if (modeRef.current === "ai") beginRef.current();
+      else void findMatch();
+    },
+    paused,
+  );
+
   const onlineLive = mode === "online" && (onlinePhase === "found" || onlinePhase === "playing");
   const playing = mode === "online" ? onlineLive : hud.phase !== "ready" && hud.phase !== "over";
+  useGameSession(onlineLive ? "online" : playing ? "solo" : "idle", {
+    summarize: () => `Goals ${gameRef.current.goals}–${gameRef.current.aiGoals}`,
+    quit: storeLeave,
+  });
   const shownYou = mode === "online" ? onlineScore.you : hud.goals;
   const shownThem = mode === "online" ? onlineScore.them : hud.aiGoals;
   const themLabel = mode === "online" ? opponentName.toUpperCase() : "CPU";
@@ -536,8 +597,8 @@ export function HyperPuck({ blocked, onExit, name, onSettings, onFeedback, onBro
           style={[styles.stage, small && styles.stageTall, hideCursor && styles.stagePlaying]}
           onLayout={(event) => { size.current = event.nativeEvent.layout; }}
           {...(Platform.OS === "web" ? {} : {
-            onStartShouldSetResponder: () => playing,
-            onMoveShouldSetResponder: () => playing,
+            onStartShouldSetResponder: () => playing && !paused,
+            onMoveShouldSetResponder: () => playing && !paused,
             onResponderGrant: drag,
             onResponderMove: drag,
           })}
@@ -548,7 +609,7 @@ export function HyperPuck({ blocked, onExit, name, onSettings, onFeedback, onBro
             game={gameRef.current}
             input={inputRef.current}
             pointer={pointerRef.current}
-            paused={paused}
+            paused={sharedPause || (!onlineLive && paused)}
             onEvents={onEvents}
             onFrame={refresh}
             onReady={() => setReady(true)}
@@ -559,10 +620,15 @@ export function HyperPuck({ blocked, onExit, name, onSettings, onFeedback, onBro
 
           {playing ? (
             <View pointerEvents="none" style={styles.hud}>
-              <View style={[styles.side, small && styles.sideSmall]}>
-                <Text style={styles.hudLabel}>SCORE</Text>
-                <Text style={[styles.points, small && styles.pointsSmall]}>{hud.score}</Text>
-              </View>
+              {mode === "online" ? (
+                // Online play awards no points; an empty slot keeps the scoreboard centred.
+                <View style={[styles.sideGap, small && styles.sideGapSmall]} />
+              ) : (
+                <View style={[styles.side, small && styles.sideSmall]}>
+                  <Text style={styles.hudLabel}>SCORE</Text>
+                  <Text style={[styles.points, small && styles.pointsSmall]}>{hud.score}</Text>
+                </View>
+              )}
               <View style={[styles.board, small && styles.boardSmall]} accessibilityLabel={"You " + shownYou + ", " + themLabel + " " + shownThem}>
                 <View style={styles.team}>
                   <Text style={[styles.teamLabel, styles.cyan]}>YOU</Text>
@@ -578,13 +644,18 @@ export function HyperPuck({ blocked, onExit, name, onSettings, onFeedback, onBro
                 <Text style={styles.hudLabel}>{mode === "online" ? "LINK" : "STREAK"}</Text>
                 {mode === "online" ? (
                   <Text style={[styles.points, small && styles.pointsSmall, { fontSize: small ? 11 : 14, color: opponentGone ? "#ffb02e" : "#7dffb0" }]}>
-                    {opponentGone ? "Opponent reconnecting…" : transport === "http" ? "● Online" : "● Live"}
+                    {opponentGone ? "● Waiting" : transport === "http" ? "● Online" : "● Live"}
                   </Text>
                 ) : (
-                <Text style={[styles.points, small && styles.pointsSmall]}>{hud.streak > 1 ? "🔥 " : ""}{hud.streak}</Text>
+                  <Text style={[styles.points, small && styles.pointsSmall]}>{hud.streak > 1 ? "🔥 " : ""}{hud.streak}</Text>
                 )}
-                <Text style={[styles.points, small && styles.pointsSmall]}>{hud.streak > 1 ? "🔥 " : ""}{hud.streak}</Text>
               </View>
+            </View>
+          ) : null}
+
+          {playing && mode === "online" && opponentGone ? (
+            <View pointerEvents="none" style={styles.goneDock} accessibilityLiveRegion="polite">
+              <Text style={styles.gone}>Opponent reconnecting…</Text>
             </View>
           ) : null}
 
@@ -602,7 +673,7 @@ export function HyperPuck({ blocked, onExit, name, onSettings, onFeedback, onBro
                 <Text style={styles.copy}>{small ? "Drag your blue mallet. First to 7 wins." : "Steer your blue mallet with the mouse or WASD. First to 7 goals wins."}</Text>
 
                 <View style={styles.modes}>
-                  <Pressable accessibilityRole="button" accessibilityLabel="Play vs AI" accessibilityState={{ selected: mode === "ai" }} style={[styles.mode, mode === "ai" && styles.modeOn]} onPress={() => { setMode("ai"); cancelQueue(); setMode("ai"); }}>
+                  <Pressable accessibilityRole="button" accessibilityLabel="Play vs AI" accessibilityState={{ selected: mode === "ai" }} style={[styles.mode, mode === "ai" && styles.modeOn]} onPress={() => { cancelQueue(); setMode("ai"); }}>
                     <Text style={[styles.modeLabel, mode === "ai" && styles.modeLabelOn]}>vs AI</Text>
                   </Pressable>
                   <Pressable accessibilityRole="button" accessibilityLabel="Play Online 1v1" accessibilityState={{ selected: mode === "online" }} style={[styles.mode, mode === "online" && styles.modeOn]} onPress={() => { setMode("online"); blur(); }}>
@@ -614,6 +685,11 @@ export function HyperPuck({ blocked, onExit, name, onSettings, onFeedback, onBro
                   <Pressable accessibilityRole="button" accessibilityLabel="Drop the puck" style={styles.play} onPress={begin}>
                     <Text style={styles.playLabel}>DROP THE PUCK</Text>
                   </Pressable>
+                ) : invitation ? (
+                  <View style={styles.queueBox}>
+                    <Text style={styles.copy}>{invitation.error || "Use the queue badge at the top to join when a player is available."}</Text>
+                    <Pressable accessibilityRole="button" style={styles.cancel} onPress={cancelQueue}><Text style={styles.copy}>Cancel queue</Text></Pressable>
+                  </View>
                 ) : onlinePhase === "searching" ? (
                   <View style={styles.queueBox}>
                     <Text style={styles.searching}>Searching for opponent…</Text>
@@ -695,21 +771,32 @@ export function HyperPuck({ blocked, onExit, name, onSettings, onFeedback, onBro
           <MaximizeButton />
         </View>
 
-        <HyperPuckChallenges open={challengesOpen} challenges={challenges} loading={challengesLoading} error={challengesError} onClose={() => setChallengesOpen(false)} />
-        {boardOpen ? (
+        <HyperPuckChallenges open={visible && challengesOpen} challenges={challenges} loading={challengesLoading} error={challengesError} onClose={() => setChallengesOpen(false)} />
+        {mode === "ai" && playing ? (
+          <BoostBar boosts={boosts} blocked={blocked || help || boardOpen || challengesOpen} controls={{
+            extra_life: { ready: hud.aiGoals > 0, apply: () => {
+              const game = gameRef.current;
+              if (game.aiGoals > 0) game.aiGoals -= 1;
+              setHud(snapshot(game));
+            } },
+          }} />
+        ) : null}
+        {visible && boardOpen ? (
           <Modal visible transparent animationType="fade" onRequestClose={() => setBoardOpen(false)}>
             <View style={styles.backdrop}>
-              <ScrollView style={styles.sheet} contentContainerStyle={styles.sheetBody}>
-                <HyperPuckLeaderboard entries={board} loading={boardLoading} error={boardError} onBack={() => setBoardOpen(false)} />
-              </ScrollView>
+              <PanelBackdrop onClose={() => setBoardOpen(false)} />
+              <HyperPuckLeaderboard entries={board} loading={boardLoading} error={boardError} onBack={() => setBoardOpen(false)} />
             </View>
           </Modal>
         ) : null}
-        {help ? (
+        {visible && help ? (
           <Modal visible transparent animationType="fade" onRequestClose={() => setHelp(false)}>
             <View style={styles.backdrop}>
+              <PanelBackdrop onClose={() => setHelp(false)} />
               <View style={[styles.card, styles.helpCard]}>
-                <Text style={styles.helpTitle}>How to play Hyper Puck</Text>
+                <PanelHeader label="Close how to play" onClose={() => setHelp(false)}>
+                  <Text style={styles.helpTitle}>How to play Hyper Puck</Text>
+                </PanelHeader>
                 <ScrollView style={{ flexShrink: 1 }}>
                   <Text style={styles.helpCopy}>
                     {"Knock the puck into the red goal and protect your cyan goal. First to 7 goals wins.\n\n"
@@ -735,13 +822,10 @@ const shadow = { textShadowColor: "rgba(0, 0, 0, 0.85)", textShadowOffset: { wid
 const styles = StyleSheet.create({
   wrap: { gap: 10 },
   stage: {
+    ...gameStageFrame,
     width: "100%",
     aspectRatio: 16 / 10,
     backgroundColor: "#04060d",
-    borderRadius: 18,
-    borderWidth: 2,
-    borderColor: "rgba(64, 196, 255, 0.7)",
-    overflow: "hidden",
     userSelect: "none",
     ...(Platform.OS === "web"
       ? ({ touchAction: "none", cursor: "crosshair", boxShadow: "0 18px 48px rgba(0,0,0,0.65), 0 0 42px rgba(20,150,255,0.3), 0 0 80px rgba(255,30,80,0.14)" } as object)
@@ -757,6 +841,10 @@ const styles = StyleSheet.create({
   sideSmall: { minWidth: 52, paddingHorizontal: 6 },
   boardSmall: { gap: 6, paddingHorizontal: 8 },
   sideRight: { alignItems: "flex-end" },
+  sideGap: { width: 70 },
+  sideGapSmall: { width: 52 },
+  goneDock: { zIndex: 4, position: "absolute", top: 62, left: 0, right: 0, alignItems: "center" },
+  gone: { color: "#ffb02e", fontSize: 13, fontWeight: "800", backgroundColor: "rgba(5, 8, 22, 0.86)", borderColor: "rgba(255, 176, 46, 0.7)", borderWidth: 1.5, borderRadius: 999, paddingVertical: 6, paddingHorizontal: 14, overflow: "hidden" },
   hudLabel: { color: "#9fc4ff", fontSize: 10, fontWeight: "900", letterSpacing: 2 },
   points: { color: "#ffffff", fontSize: 24, fontWeight: "900", ...shadow },
   pointsSmall: { fontSize: 17 },
@@ -814,8 +902,6 @@ const styles = StyleSheet.create({
   play: { backgroundColor: "#ff7a00", borderColor: "#ffd18a", borderWidth: 2, borderRadius: 14, paddingVertical: 11, paddingHorizontal: 34, alignItems: "center" },
   playLabel: { color: "#1b0b02", fontSize: 17, fontWeight: "900", letterSpacing: 1.5 },
   backdrop: { flex: 1, alignItems: "center", justifyContent: "center", padding: 16, backgroundColor: "rgba(3, 5, 12, 0.8)" },
-  sheet: { width: "100%", maxWidth: 560, maxHeight: "90%" },
-  sheetBody: { flexGrow: 1, justifyContent: "center" },
   helpCard: { width: "100%", maxHeight: "90%", alignItems: "stretch" },
   helpTitle: { color: "#ffffff", fontSize: 22, fontWeight: "900" },
   helpCopy: { color: "#d6e4ff", lineHeight: 21 },

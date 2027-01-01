@@ -3,6 +3,7 @@ import { useFrame } from "@react-three/fiber";
 import * as T from "three";
 import { FloodlightTowers, RopeModel } from "./Models";
 import { useCricketTexture } from "./useCricketTexture";
+import { useGraphicsQuality } from "../graphicsQuality";
 
 type V = [number,number,number];
 export function Block({at, size, color, lit=false, tilt=0}:{
@@ -28,7 +29,12 @@ function skyTexture(){
     const c=[0,1,2].map(j=>c0[j]+(c1[j]-c0[j])*f);
     for(let x=0;x<w;x++){
       const star=y>h*.56&&rand()>.9995?rand()*120:0;
-      data.set([c[0]+star,c[1]+star,c[2]+star,255],(y*w+x)*4);
+      // Write the same RGBA bytes without allocating two million temporary arrays.
+      const offset=(y*w+x)*4;
+      data[offset]=c[0]+star;
+      data[offset+1]=c[1]+star;
+      data[offset+2]=c[2]+star;
+      data[offset+3]=255;
     }
   }
   const tex=new T.DataTexture(data,w,h);
@@ -146,7 +152,14 @@ function Lights(){
   </>;
 }
 
-const Crowd = memo(function Crowd(){
+// Keep the crowd split into sections with separate bounds so the renderer can cull
+// sections outside the camera. Medium seats 360 spectators per row instead of 600.
+const sections=12;
+const Crowd = memo(function Crowd({perRow}:{perRow:number}){
+  return <>{Array.from({length:sections},(_,index)=><CrowdSection key={index} index={index} perRow={perRow}/>)}</>;
+});
+
+function CrowdSection({index,perRow}:{index:number;perRow:number}){
   const heads=useRef<T.InstancedMesh>(null);
   const people=useRef<T.InstancedMesh>(null);
   useLayoutEffect(()=>{
@@ -155,35 +168,37 @@ const Crowd = memo(function Crowd(){
     const color=new T.Color();
     // Night crowd: mostly deep tones with pockets of bright shirts and banners.
     const kit=["#1b2f5c","#23365f","#7a2634","#2d4a6e","#1f5a56","#c98a32","#a9b4c8","#b8432f","#2a2f45","#38699c"];
-    for(let i=0;i<14400;i++){
-      const row=Math.floor(i/600), angle=(i%600+.5*(row%2))*Math.PI/300;
+    const perSection=24*perRow/sections, perSlice=perRow/sections;
+    for(let slot=0;slot<perSection;slot++){
+      const i=Math.floor(slot/perSlice)*perRow+index*perSlice+slot%perSlice;
+      const row=Math.floor(i/perRow), angle=(i%perRow+.5*(row%2))*Math.PI*2/perRow;
       const radius=65+row*.68;
       transform.position.set(Math.sin(angle)*radius,1.43+row*.49+Math.floor(row/8)*1.65,Math.cos(angle)*radius);
       transform.rotation.y=angle;
       const height=.51+Math.random()*.2;
       transform.scale.set(.47,height,.32);
       transform.updateMatrix();
-      people.current.setMatrixAt(i,transform.matrix);
+      people.current.setMatrixAt(slot,transform.matrix);
       transform.position.y+=height*.5+.1;
       transform.scale.setScalar(.133);
       transform.updateMatrix();
-      heads.current.setMatrixAt(i,transform.matrix);
-      heads.current.setColorAt(i,color.set(["#3d2119","#a8815f","#5e3a26","#8a5a3a"][i%4]));
-      people.current.setColorAt(i,color.set(kit[Math.floor(Math.random()*kit.length)]));
+      heads.current.setMatrixAt(slot,transform.matrix);
+      heads.current.setColorAt(slot,color.set(["#3d2119","#a8815f","#5e3a26","#8a5a3a"][i%4]));
+      people.current.setColorAt(slot,color.set(kit[Math.floor(Math.random()*kit.length)]));
     }
     heads.current.instanceMatrix.needsUpdate=true;
     if(heads.current.instanceColor) heads.current.instanceColor.needsUpdate=true;
     people.current.instanceMatrix.needsUpdate=true;
     if(people.current.instanceColor) people.current.instanceColor.needsUpdate=true;
-  },[]);
+  },[index,perRow]);
   return <>
-  <instancedMesh ref={heads} args={[undefined,undefined,14400]}>
+  <instancedMesh ref={heads} args={[undefined,undefined,24*perRow/sections]}>
     <octahedronGeometry/><meshStandardMaterial/>
   </instancedMesh>
-  <instancedMesh ref={people} args={[undefined,undefined,14400]}>
+  <instancedMesh ref={people} args={[undefined,undefined,24*perRow/sections]}>
     <cylinderGeometry args={[.57,.41,1,6]}/><meshStandardMaterial/>
   </instancedMesh></>;
-});
+}
 
 function Band({r,y,h,color,lit=false}:{r:number;y:number;h:number;color:string;lit?:boolean}){
   return <mesh position-y={y}>
@@ -196,6 +211,7 @@ export const fielders: [number,number][] = [
 ];
 
 export const Ground=memo(function Ground(){
+  const {low,medium}=useGraphicsQuality();
   const sky=useMemo(skyTexture,[]);
   const halo=useMemo(haloTexture,[]);
   return <>
@@ -212,8 +228,7 @@ export const Ground=memo(function Ground(){
       <cylinderGeometry args={[60.7,60.7,.07,160,1,true]}/>
       <meshBasicMaterial color={[1.5,1.6,1.8]} side={T.DoubleSide}/>
     </mesh>
-    <Crowd/>
-    <Flashes/>
+    {low?null:<><Crowd key={medium?"half":"full"} perRow={medium?360:600}/><Flashes/></>}
     <Band r={64} y={.5} h={1} color="#0a2c4c"/>
     {[0,1,2].map(i=><group key={i}>
       <Band r={65+i*5.44} y={.6+i*5.57} h={1.4} color="#111f42"/>

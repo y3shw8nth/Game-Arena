@@ -1,25 +1,25 @@
 // Shared graphics quality setting for the Game Arena.
 //
-// Modes: "auto" (default), "high", and "low" (Data Saver). "auto" resolves to "low" when the
+// Modes: "auto" (default), "high", "medium", and "low" (Data Saver). "auto" resolves to "low" when the
 // browser reports Data Saver (navigator.connection.saveData) or a 2G / slow-2G connection,
-// otherwise "high".
+// "medium" on touch-first browsers, otherwise "high".
 //
 // The choice is saved in localStorage on the web (AsyncStorage on native) and mirrored into a
 // first-party 1-year cookie, the same way the Music and Game volume settings persist.
 //
-// In Low mode the shared model loader skips downloading the heavy Blender .glb models for games
-// that already draw lightweight procedural fallbacks, and the shared renderer guard caps the
-// pixel ratio, turns off shadow maps and antialiasing, and marks <html data-low-quality="true">
-// so CSS can drop blur and backdrop filters.
+// In Low mode the lobby draws flat tiles with no artwork, snow or effects; games render at a
+// reduced pixel ratio without shadows, antialiasing, bloom or mirrors; the model loader fetches
+// the small copies in assets/models/low (or nothing, where a procedural stand-in exists); and
+// <html data-graphics-quality="low"> lets CSS drop blur, glows and transitions.
 
 import { useEffect, useState } from "react";
 
-export type GraphicsQualityPreference = "auto" | "high" | "low";
-export type GraphicsQuality = "high" | "low";
+export type GraphicsQualityPreference = "auto" | "high" | "medium" | "low";
+export type GraphicsQuality = "high" | "medium" | "low";
 
 export const GRAPHICS_QUALITY_KEY = "arena_graphics_quality";
 const COOKIE_MAX_AGE = 60 * 60 * 24 * 365;
-const PREFERENCES: GraphicsQualityPreference[] = ["auto", "high", "low"];
+const PREFERENCES: GraphicsQualityPreference[] = ["auto", "high", "medium", "low"];
 
 type ConnectionInfo = { saveData?: boolean; effectiveType?: string; addEventListener?: (type: string, listener: () => void) => void };
 
@@ -44,11 +44,12 @@ function connection(): ConnectionInfo | undefined {
 export function resolveGraphicsQuality(
   pref: GraphicsQualityPreference,
   info: { saveData?: boolean; effectiveType?: string } | undefined | null,
+  touchFirst = false,
 ): GraphicsQuality {
-  if (pref === "high" || pref === "low") return pref;
+  if (pref === "high" || pref === "medium" || pref === "low") return pref;
   if (info?.saveData === true) return "low";
   if (info?.effectiveType === "slow-2g" || info?.effectiveType === "2g") return "low";
-  return "high";
+  return touchFirst ? "medium" : "high";
 }
 
 function readCookie(key: string): string | null {
@@ -100,6 +101,7 @@ function writeStored(value: string) {
 function applyDocumentFlag() {
   try {
     if (typeof document === "undefined" || !document.documentElement) return;
+    document.documentElement.setAttribute("data-graphics-quality", resolved);
     if (resolved === "low") document.documentElement.setAttribute("data-low-quality", "true");
     else document.documentElement.removeAttribute("data-low-quality");
   } catch {
@@ -118,7 +120,8 @@ function emit() {
 }
 
 function recompute(notify: boolean) {
-  const next = resolveGraphicsQuality(preference, connection());
+  const touchFirst = typeof window !== "undefined" && window.matchMedia?.("(pointer: coarse)").matches;
+  const next = resolveGraphicsQuality(preference, connection(), touchFirst);
   const changed = next !== resolved;
   resolved = next;
   applyDocumentFlag();
@@ -186,7 +189,7 @@ export function setGraphicsQualityPreference(pref: GraphicsQualityPreference) {
   emit();
 }
 
-/** The effective quality right now: "low" or "high" (with "auto" resolved). */
+/** The effective quality right now (with "auto" resolved). */
 export function getGraphicsQuality(): GraphicsQuality {
   return resolved;
 }
@@ -209,15 +212,35 @@ export type GraphicsQualityState = {
   preference: GraphicsQualityPreference;
   quality: GraphicsQuality;
   low: boolean;
+  medium: boolean;
+  /** True only for the full flagship look: post-processing, mirrors and full-size assets. */
+  high: boolean;
 };
 
 /** React hook: re-renders when the graphics quality setting changes. */
 export function useGraphicsQuality(): GraphicsQualityState {
-  const read = (): GraphicsQualityState => ({ preference, quality: resolved, low: resolved === "low" });
+  const read = (): GraphicsQualityState => ({ preference, quality: resolved, low: resolved === "low", medium: resolved === "medium", high: resolved === "high" });
   const [state, setState] = useState<GraphicsQualityState>(read);
   useEffect(() => {
     setState(read());
     return subscribeGraphicsQuality(() => setState(read()));
   }, []);
   return state;
+}
+
+/** Share of CSS pixels Low mode renders in each direction: 0.66 shades under half the pixels of 1x. */
+export const LOW_PIXEL_RATIO = 0.66;
+/** Medium renders between 0.85x and 1x, so high-density screens are not shaded at 2x. */
+export const MEDIUM_PIXEL_RATIO: [number, number] = [0.85, 1];
+
+/**
+ * Resolution and shadow settings for a game's <Canvas>. React Three Fiber applies them again
+ * whenever they change, so switching modes takes effect on a stage that is already open.
+ */
+export function useCanvasQuality<S extends boolean | "percentage">(shadows: S) {
+  const { low, medium } = useGraphicsQuality();
+  return {
+    dpr: (low ? LOW_PIXEL_RATIO : medium ? MEDIUM_PIXEL_RATIO : [1, 2]) as number | [number, number],
+    shadows: (low ? false : shadows) as S | false,
+  };
 }

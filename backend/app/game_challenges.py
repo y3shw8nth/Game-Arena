@@ -14,10 +14,13 @@ Counter changes are {"add": {counter: amount}, "max": {counter: value}}. A chall
 
 from typing import Any, Literal
 
-from fastapi import Header
+from fastapi import Header, HTTPException
 from pydantic import BaseModel, Field
 
+from app.club import Club
+from app.schemas import CLUB_LIMITS
 from app.db import get_connection
+from app.game_control import require_game_available
 from app.wallet import (
     BADGES,
     CURRENCY_CODE,
@@ -138,6 +141,16 @@ GAME_CHALLENGES: dict[str, list[dict[str, Any]]] = {
             "target": 1200,
             "reward_ac": 15,
         },
+    ],
+    "hyper_puck_v2": [
+        {"id": "hyper_puck_v2_finish_1", "name": "Warm Up", "description": "Finish a Hyper Puck V2 match today.",
+         "metric": "matches_finished", "target": 1, "reward_ac": 5},
+        {"id": "hyper_puck_v2_goals_5", "name": "Find the Slot", "description": "Score 5 goals in Hyper Puck V2 today.",
+         "metric": "goals", "target": 5, "reward_ac": 10},
+        {"id": "hyper_puck_v2_win_1", "name": "Win a Match", "description": "Win 1 Hyper Puck V2 match today.",
+         "metric": "matches_won", "target": 1, "reward_ac": 15},
+        {"id": "hyper_puck_v2_goals_15", "name": "On a Roll", "description": "Score 15 goals in Hyper Puck V2 today.",
+         "metric": "goals", "target": 15, "reward_ac": 20},
     ],
     "hyper_puck": [
         {
@@ -314,6 +327,7 @@ def _game_payload(connection: Any, wallet_id: int, game: str) -> WalletOut:
 
 def load_game_wallet(game: str, user_id: int | None, guest_id: str | None) -> WalletOut:
     with get_connection() as connection:
+        require_game_available(connection, game)
         wallet = _ensure_wallet(connection, user_id, guest_id)
         payload = _game_payload(connection, int(wallet["id"]), game)
         connection.commit()
@@ -330,6 +344,7 @@ def record_game_progress(
 ) -> WalletOut:
     """Apply one report's counter changes once per (wallet, game, event_id)."""
     with get_connection() as connection:
+        require_game_available(connection, game)
         wallet = _ensure_wallet(connection, user_id, guest_id)
         wallet_id = int(wallet["id"])
         connection.execute("SELECT id FROM wallets WHERE id = %s FOR UPDATE", (wallet_id,))
@@ -527,3 +542,79 @@ def record_hyper_puck(
         },
         maximum={"best_score": payload.game_score},
     )
+
+
+
+class HyperPuckV2Report(BaseModel):
+    """Sent after each goal you score in Hyper Puck V2, and once when a match ends."""
+
+    event_id: str = EVENT_ID
+    goals: int = Field(default=0, ge=0, le=7)
+    matches_finished: int = Field(default=0, ge=0, le=1)
+    matches_won: int = Field(default=0, ge=0, le=1)
+    game_score: int = Field(default=0, ge=0, le=2700)
+
+
+@router.get("/api/wallet/hyper_puck_v2", response_model=WalletOut)
+def get_hyper_puck_v2_wallet(
+    authorization: str | None = Header(default=None),
+    x_guest_id: str | None = Header(default=None, alias="X-Guest-Id"),
+) -> WalletOut:
+    user_id, guest_id = require_wallet_owner(authorization, x_guest_id)
+    return load_game_wallet("hyper_puck_v2", user_id, guest_id)
+
+
+@router.post("/api/wallet/hyper_puck_v2", response_model=WalletOut)
+def record_hyper_puck_v2(
+    payload: HyperPuckV2Report,
+    authorization: str | None = Header(default=None),
+    x_guest_id: str | None = Header(default=None, alias="X-Guest-Id"),
+) -> WalletOut:
+    user_id, guest_id = require_wallet_owner(authorization, x_guest_id)
+    return record_game_progress(
+        "hyper_puck_v2",
+        user_id,
+        guest_id,
+        payload.event_id,
+        add={
+            "goals": payload.goals,
+            "matches_finished": payload.matches_finished,
+            "matches_won": payload.matches_won,
+        },
+        maximum={"best_score": payload.game_score},
+    )
+
+
+for key, goal in [("pool_masters", 300), ("spin_clash", 200), ("arrow_legends", 40), ("mini_golf_paradise", 250)]:
+    GAME_CHALLENGES[key] = [
+        {"id": f"{key}_{metric}_{target}", "name": title, "description": description,
+         "metric": metric, "target": target, "reward_ac": reward}
+        for metric, target, reward, title, description in [
+            ("rounds", 1, 5, "Opening act", "Finish a solo round."),
+            ("best_score", goal, 10, "On form", f"Score {goal} in one round."),
+            ("points", goal * 3, 15, "On a roll", f"Collect {goal * 3} points today."),
+            ("rounds", 4, 15, "Encore", "Finish four solo rounds."),
+        ]
+    ]
+
+
+class ClubReport(QueuedReport):
+    event_id: str = EVENT_ID
+    score: int = Field(ge=0)
+
+
+@router.get("/api/wallet/club/{game}", response_model=WalletOut)
+def club_wallet(game: Club, authorization: str | None = Header(default=None),
+                x_guest_id: str | None = Header(default=None, alias="X-Guest-Id")):
+    return load_game_wallet(game, *require_wallet_owner(authorization, x_guest_id))
+
+
+@router.post("/api/wallet/club/{game}", response_model=WalletOut)
+def club_result(game: Club, payload: ClubReport, authorization: str | None = Header(default=None),
+                x_guest_id: str | None = Header(default=None, alias="X-Guest-Id")):
+    if payload.score > CLUB_LIMITS[game]:
+        raise HTTPException(422, "Invalid score")
+    user_id, guest_id = require_wallet_owner(authorization, x_guest_id)
+    payload.check_scope(user_id, guest_id)
+    return record_game_progress(game, user_id, guest_id, payload.event_id,
+                                add={"rounds": 1, "points": payload.score}, maximum={"best_score": payload.score})

@@ -3,6 +3,7 @@ import { Platform } from "react-native";
 import * as WebBrowser from "expo-web-browser";
 import { apiRequest } from "./api";
 import { cookieRememberHeaders } from "./session";
+import { guestSignInHeaders } from "./guestTransfer";
 
 WebBrowser.maybeCompleteAuthSession();
 
@@ -26,12 +27,23 @@ export type PlayerProfile = {
   games_played: number;
   best_score: number;
   average_score: number;
+  /** True for whitelisted developers. Unlocks the Developer tools. */
+  is_dev?: boolean;
+  /** True for developers whose email may add AC (Developer > Reload AC). */
+  can_reload_ac?: boolean;
+  gamer_id?: string | null;
+  /** True until a signed-in player confirms a Gamer ID. */
+  needs_gamer_id?: boolean;
+  gamer_id_changes_remaining?: number;
+  gamer_id_next_change_at?: string | null;
 };
 
 export type LoginResponse = {
   token: string;
   player: PlayerProfile;
   new_account?: boolean;
+  /** Guest AC the server moved into a brand-new account. Always 0 for an existing account. */
+  guest_ac_transferred?: number;
 };
 
 const discoveries: Record<AuthProvider, AuthSession.DiscoveryDocument> = {
@@ -59,16 +71,24 @@ export async function loadProfile(apiBase: string, token: string): Promise<Playe
   return apiRequest<PlayerProfile>(apiBase, "/api/me", { headers: authHeaders(token) });
 }
 
-export async function saveDisplayName(
-  apiBase: string,
-  token: string,
-  displayName: string,
-): Promise<PlayerProfile> {
-  return apiRequest<PlayerProfile>(apiBase, "/api/me/name", {
+export async function loadGamerIdSuggestions(apiBase: string, token: string, count: number): Promise<string[]> {
+  const reply = await apiRequest<{ suggestions: string[] }>(
+    apiBase, "/api/account/gamer-id/suggestions?count=" + count, { headers: authHeaders(token) });
+  return reply.suggestions;
+}
+
+export function checkGamerId(apiBase: string, token: string, gamerId: string) {
+  return apiRequest<{ gamer_id: string; valid: boolean; available: boolean; reason: string }>(
+    apiBase, "/api/account/gamer-id/check?gamer_id=" + encodeURIComponent(gamerId), { headers: authHeaders(token) });
+}
+
+export async function saveGamerId(apiBase: string, token: string, gamerId: string): Promise<PlayerProfile> {
+  const reply = await apiRequest<{ player: PlayerProfile }>(apiBase, "/api/account/gamer-id", {
     method: "POST",
     headers: { "Content-Type": "application/json", ...authHeaders(token) },
-    body: JSON.stringify({ display_name: displayName }),
+    body: JSON.stringify({ gamer_id: gamerId }),
   });
+  return reply.player;
 }
 
 export function logoutSession(apiBase: string, token: string, signal: AbortSignal) {
@@ -93,6 +113,7 @@ export async function signInWithProvider(
   apiBase: string,
   provider: AuthProvider,
   config: ProviderConfig,
+  guestId = "",
 ): Promise<LoginResponse> {
   if (!config.enabled || !config.client_id) {
     throw new Error(`${providerLabel(provider)} sign-in is not set up yet.`);
@@ -112,7 +133,7 @@ export async function signInWithProvider(
     // Apple rejects response_mode=fragment when name or email is requested (it requires form_post,
     // which a static page cannot read). The Apple ID token already carries the email when shared.
     scopes:
-      provider === "facebook" ? ["public_profile"] : provider === "apple" ? [] : ["openid", "profile", "email"],
+      provider === "facebook" ? ["public_profile", "email"] : provider === "apple" ? [] : ["openid", "profile", "email"],
     usePKCE: false,
     extraParams:
       provider === "apple"
@@ -126,7 +147,7 @@ export async function signInWithProvider(
   // ("Popup window was blocked..."). Send this tab to the provider instead and finish sign-in
   // with completeWebRedirectSignIn() when the provider redirects back.
   if (Platform.OS === "web" && typeof window !== "undefined") {
-    return startWebRedirectSignIn(provider, config.client_id, redirectUri);
+    return startWebRedirectSignIn(provider, config.client_id, redirectUri, guestId);
   }
 
   const result = await request.promptAsync(discoveries[provider]);
@@ -145,7 +166,7 @@ export async function signInWithProvider(
 
   return apiRequest<LoginResponse>(apiBase, "/api/auth/login", {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...(await cookieRememberHeaders()) },
+    headers: { "Content-Type": "application/json", ...(await cookieRememberHeaders()), ...guestSignInHeaders(guestId) },
     body: JSON.stringify(body),
   });
 }
@@ -156,7 +177,7 @@ const PENDING_OAUTH_KEY = "game_arena_pending_oauth";
 // A pending redirect older than this is stale (for example the player closed the provider page).
 const PENDING_OAUTH_MAX_AGE_MS = 15 * 60 * 1000;
 
-type PendingOAuth = { provider: AuthProvider; state: string; nonce: string; ts: number };
+type PendingOAuth = { provider: AuthProvider; state: string; nonce: string; ts: number; guestId?: string };
 
 function randomToken(): string {
   const bytes = new Uint8Array(16);
@@ -183,6 +204,7 @@ function readPendingOAuth(): PendingOAuth | null {
       state: parsed.state,
       nonce: typeof parsed.nonce === "string" ? parsed.nonce : "",
       ts: typeof parsed.ts === "number" ? parsed.ts : 0,
+      guestId: typeof parsed.guestId === "string" ? parsed.guestId : "",
     };
   } catch {
     return null;
@@ -203,7 +225,7 @@ export function buildWebAuthUrl(provider: AuthProvider, clientId: string, redire
   params.set("client_id", clientId);
   params.set("redirect_uri", redirectUri);
   params.set("response_type", provider === "facebook" ? "token" : "id_token");
-  const scopes = provider === "facebook" ? ["public_profile"] : provider === "apple" ? [] : ["openid", "profile", "email"];
+  const scopes = provider === "facebook" ? ["public_profile", "email"] : provider === "apple" ? [] : ["openid", "profile", "email"];
   if (scopes.length) params.set("scope", scopes.join(" "));
   params.set("state", state);
   if (provider === "google") params.set("nonce", nonce);
@@ -211,12 +233,14 @@ export function buildWebAuthUrl(provider: AuthProvider, clientId: string, redire
   return discoveries[provider].authorizationEndpoint + "?" + params.toString();
 }
 
-function startWebRedirectSignIn(provider: AuthProvider, clientId: string, redirectUri: string): Promise<LoginResponse> {
+function startWebRedirectSignIn(provider: AuthProvider, clientId: string, redirectUri: string, guestId = ""): Promise<LoginResponse> {
   const state = provider + "." + randomToken();
   const nonce = randomToken();
   const url = buildWebAuthUrl(provider, clientId, redirectUri, state, nonce);
   try {
-    const pending: PendingOAuth = { provider, state, nonce, ts: Date.now() };
+    // Remember the guest wallet that was active when sign-in started, so the server can move
+    // its AC into the account if (and only if) this sign-in creates a brand-new account.
+    const pending: PendingOAuth = { provider, state, nonce, ts: Date.now(), guestId: guestId.trim() };
     window.sessionStorage.setItem(PENDING_OAUTH_KEY, JSON.stringify(pending));
   } catch {
     // Without sessionStorage the provider in the state prefix still identifies the sign-in.
@@ -251,7 +275,7 @@ function cleanRedirectUrl(query: URLSearchParams) {
  * On web page load, finishes a sign-in that was started with a same-tab redirect.
  * Returns the login result, null when no redirect sign-in is pending, or throws a friendly error.
  */
-export async function completeWebRedirectSignIn(apiBase: string): Promise<LoginResponse | null> {
+export async function completeWebRedirectSignIn(apiBase: string, guestId = ""): Promise<LoginResponse | null> {
   if (Platform.OS !== "web" || typeof window === "undefined") return null;
 
   const hash = window.location.hash.startsWith("#") ? window.location.hash.slice(1) : window.location.hash;
@@ -307,7 +331,7 @@ export async function completeWebRedirectSignIn(apiBase: string): Promise<LoginR
     if (!accessToken) throw new Error("Facebook sign-in did not return a token.");
     return apiRequest<LoginResponse>(apiBase, "/api/auth/login", {
       method: "POST",
-      headers: { "Content-Type": "application/json", ...(await cookieRememberHeaders()) },
+      headers: { "Content-Type": "application/json", ...(await cookieRememberHeaders()), ...guestSignInHeaders(pending?.guestId || guestId) },
       body: JSON.stringify({ provider, access_token: accessToken }),
     });
   }
@@ -322,7 +346,7 @@ export async function completeWebRedirectSignIn(apiBase: string): Promise<LoginR
   }
   return apiRequest<LoginResponse>(apiBase, "/api/auth/login", {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...(await cookieRememberHeaders()) },
+    headers: { "Content-Type": "application/json", ...(await cookieRememberHeaders()), ...guestSignInHeaders(pending?.guestId || guestId) },
     body: JSON.stringify({ provider, id_token: idToken }),
   });
 }

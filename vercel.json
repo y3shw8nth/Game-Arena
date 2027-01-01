@@ -16,5 +16,14 @@
       "source": "/index.html",
       "headers": [{ "key": "Cache-Control", "value": "no-store, no-cache, must-revalidate" }]
     }
-  ]
+  ],
+  "crons": [
+    { "path": "/api/internal/cleanup-retention", "schedule": "15 3 * * *" }
+  ],
+  "git": {
+    "deploymentEnabled": {
+      "*": false,
+      "main": true
+    }
+  }
 }

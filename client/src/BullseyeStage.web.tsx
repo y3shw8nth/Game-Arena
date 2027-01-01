@@ -1,9 +1,10 @@
+import { useCanvasQuality, useGraphicsQuality } from "./graphicsQuality";
 import { StagePoster } from "./StagePoster";
 import { useEffect } from "react";
-import { Canvas } from "@react-three/fiber";
+import { Canvas } from "./ArenaCanvas";
 import { Image, StyleSheet, View } from "react-native";
 import * as THREE from "three";
-import { MaximizeButton } from "./GameFrame";
+import { MaximizeButton, gameStageFrame } from "./GameFrame";
 import { BullseyeWorld, type BoardDart } from "./BullseyeWorld";
 import { WarmShaders } from "./warmShaders";
 import { BullseyeBloom } from "./BullseyeBloom";
@@ -12,11 +13,14 @@ export function BullseyeStage(props: {
   aim: BoardDart;
   stuck: BoardDart[];
   flight: BoardDart | null;
-  flightStart: number;
+  flightTime: { current: number };
   done: boolean;
   onAim: (x: number, y: number) => void;
   onThrow: () => void;
+  zoom?: boolean;
 }) {
+  const quality = useCanvasQuality("percentage");
+  const { high } = useGraphicsQuality();
   useEffect(() => {
     // Dress the shared maximize button as a brass pub fitting while Bullseye is open.
     if (typeof document === "undefined") return;
@@ -33,8 +37,7 @@ export function BullseyeStage(props: {
     <View nativeID="bullseye-stage" style={styles.stage} accessibilityLabel="3D first-person dartboard">
       <StagePoster source={require("../assets/arena/bullseye.jpg")} />
       <Canvas
-        shadows="percentage"
-        dpr={[1, 2]}
+        {...quality}
         camera={{ fov: 50, near: 0.05, far: 60, position: [0.15, 0.25, 8.9] }}
         gl={{ antialias: true, alpha: false, toneMapping: THREE.ACESFilmicToneMapping, toneMappingExposure: 1.14 }}
         style={styles.canvas}
@@ -42,7 +45,7 @@ export function BullseyeStage(props: {
       >
         <BullseyeWorld {...props} />
         <WarmShaders />
-        <BullseyeBloom />
+        {high ? <BullseyeBloom /> : null}
       </Canvas>
       <View pointerEvents="none" style={styles.vignette} />
       <View pointerEvents="none" style={styles.innerFrame} />
@@ -78,14 +81,11 @@ const styles = StyleSheet.create({
     borderColor: "rgba(255, 214, 150, 0.28)",
   },
   stage: {
+    ...gameStageFrame,
     width: "100%",
     aspectRatio: 600 / 560,
     maxHeight: 560,
     backgroundColor: "#0b0f1a",
-    borderRadius: 16,
-    borderWidth: 3,
-    borderColor: "#c8903f",
-    overflow: "hidden",
     boxShadow: "0 0 0 1px rgba(255, 220, 160, 0.35), inset 0 0 0 1px rgba(60, 30, 10, 0.8), 0 18px 48px rgba(0, 0, 0, 0.6), 0 0 40px rgba(232, 140, 60, 0.26)",
   },
   canvas: { width: "100%", height: "100%", backgroundColor: "#0b0f1a", opacity: 0, zIndex: 1 },

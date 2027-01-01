@@ -1,0 +1,895 @@
+"""Cooperative PR lifecycle claims, backed by PostgreSQL, not process locks.
+
+Only the two review/verification jobs are coordinated here. The worker still
+verifies GitHub state and performs external mutations using its own connector.
+An action marker survives lease expiry. After a bounded grace period, a new
+generation can reconcile that exact action and may consume one retry only
+after checking that the external mutation definitely did not apply.
+"""
+from datetime import datetime, timedelta, timezone
+import re
+
+from app.db import get_connection
+from tools.feedback import normalize_actor_slug
+
+REPOSITORY = "Jayesh-Gaming-World/Game-Arena"
+LEASE_SECONDS = {"ready_for_review": 300, "post_merge_verification": 900, "pr_review": 900}
+ACTION_GRACE_SECONDS = {"ready_for_review": 300, "post_merge_verification": 900, "pr_review": 900}
+CLOUD_DELAY_SECONDS = 300
+READY = "ready_for_review"
+POST_MERGE = "post_merge_verification"
+REVIEW = "pr_review"
+JOB_TYPES = (READY, POST_MERGE, REVIEW)
+# pr_review records the maintainer review that happens between marking a PR
+# ready and merging it. It locks no external action; its outcome is recorded
+# by complete_pr_job. Each completed changes_requested round leaves the job
+# re-claimable, and the next claim starts the next round (generation + 1).
+REVIEW_OUTCOMES = ("changes_requested", "approved_merged")
+# The repository owner account runs the maintainer review of every contributor PR.
+MAINTAINER_LOGINS = ("jayeshvenkat",)
+REVIEW_URL_MAX = 500
+_REVIEW_URL = re.compile(
+    r"https://github\.com/Jayesh-Gaming-World/Game-Arena/pull/([1-9][0-9]{0,9})"
+    r"(?:/(?:files|commits|checks))?"
+    r"(?:\?[A-Za-z0-9_=&%.-]{0,200})?"
+    r"(?:#[A-Za-z0-9_:.-]{1,120})?"
+)
+WORKER_IDS = ("local-primary", "cloud-standby")
+ACTIONS = {
+    "ready_for_review": ("mark_ready",),
+    "post_merge_verification": ("mark_fixed", "sync_fork", "close_feedback"),
+    "pr_review": (),
+}
+CHECKPOINT_MAX = 1000
+# Serialize only the very short coordination transactions (never external work).
+# This also makes cross-PR fork sync reservations atomic and deadlock-free.
+LOCK_NAMESPACE = 195
+LOCK_KEY = 1
+
+
+class LifecycleError(Exception):
+    """A sanitized validation or coordination error."""
+
+
+def init_pr_lifecycle() -> None:
+    with get_connection() as connection:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS pr_lifecycle_jobs (
+                pr_number INTEGER NOT NULL CHECK (pr_number > 0),
+                job_type TEXT NOT NULL CHECK (job_type IN ('ready_for_review', 'post_merge_verification', 'pr_review')),
+                feedback_id INTEGER NOT NULL CHECK (feedback_id > 0),
+                owner_login TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                head_sha TEXT NOT NULL,
+                eligible_at TIMESTAMPTZ NOT NULL,
+                generation BIGINT NOT NULL CHECK (generation > 0),
+                worker_id TEXT CHECK (worker_id IN ('local-primary', 'cloud-standby')),
+                invocation_id TEXT,
+                lease_expires_at TIMESTAMPTZ,
+                claimed_at TIMESTAMPTZ,
+                last_renewed_at TIMESTAMPTZ,
+                active_action TEXT CHECK (active_action IN ('mark_ready', 'mark_fixed', 'sync_fork', 'close_feedback')),
+                action_started_at TIMESTAMPTZ,
+                action_started_generation BIGINT,
+                action_retry_granted BOOLEAN NOT NULL DEFAULT FALSE,
+                checkpoint TEXT,
+                last_verified_action TEXT CHECK (last_verified_action IN ('mark_ready', 'mark_fixed', 'sync_fork', 'close_feedback')),
+                completed_at TIMESTAMPTZ,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+                PRIMARY KEY (pr_number, job_type),
+                CHECK ((worker_id IS NULL) = (invocation_id IS NULL)),
+                CHECK ((worker_id IS NULL) = (lease_expires_at IS NULL)),
+                CHECK ((active_action IS NULL) = (action_started_at IS NULL)),
+                CHECK (active_action IS NULL OR worker_id IS NOT NULL),
+                CHECK (completed_at IS NULL OR worker_id IS NULL)
+            )
+        """)
+        # Additive, idempotent migration for an existing coordination table.
+        connection.execute("ALTER TABLE pr_lifecycle_jobs ADD COLUMN IF NOT EXISTS action_started_generation BIGINT")
+        connection.execute("ALTER TABLE pr_lifecycle_jobs ADD COLUMN IF NOT EXISTS action_retry_granted BOOLEAN NOT NULL DEFAULT FALSE")
+        # Older checkpoints may contain a proof that has already been discarded.
+        # Keep them for owner reconciliation but withhold them from the monitor.
+        connection.execute("ALTER TABLE pr_lifecycle_jobs ADD COLUMN IF NOT EXISTS checkpoint_redacted BOOLEAN NOT NULL DEFAULT FALSE")
+        # Do not infer the start of a pre-existing lease from updated_at: action
+        # reservations, retries and checkpoint writes also modify that timestamp.
+        connection.execute("ALTER TABLE pr_lifecycle_jobs ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ")
+        connection.execute("ALTER TABLE pr_lifecycle_jobs ADD COLUMN IF NOT EXISTS last_renewed_at TIMESTAMPTZ")
+        connection.execute("""
+            UPDATE pr_lifecycle_jobs SET action_started_generation = generation
+            WHERE active_action IS NOT NULL AND action_started_generation IS NULL
+        """)
+        # A database constraint backs up the transactional fork reservation.
+        connection.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS pr_lifecycle_one_fork_sync
+            ON pr_lifecycle_jobs (owner_login) WHERE active_action = 'sync_fork'
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS pr_lifecycle_owner_jobs
+            ON pr_lifecycle_jobs (owner_login, actor, updated_at DESC)
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS pr_lifecycle_feedback_jobs
+            ON pr_lifecycle_jobs (feedback_id)
+        """)
+        # pr_review migration: widen the job_type check on tables created before
+        # review rounds existed, and add the review outcome columns. Idempotent.
+        connection.execute("""
+            DO $$
+            DECLARE existing RECORD;
+            BEGIN
+                FOR existing IN
+                    SELECT conname, pg_get_constraintdef(oid) AS definition
+                    FROM pg_constraint
+                    WHERE conrelid = 'pr_lifecycle_jobs'::regclass AND contype = 'c'
+                      AND pg_get_constraintdef(oid) LIKE '%job_type%'
+                      AND pg_get_constraintdef(oid) NOT LIKE '%pr_review%'
+                LOOP
+                    EXECUTE format('ALTER TABLE pr_lifecycle_jobs DROP CONSTRAINT %I', existing.conname);
+                END LOOP;
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conrelid = 'pr_lifecycle_jobs'::regclass AND contype = 'c'
+                      AND pg_get_constraintdef(oid) LIKE '%job_type%'
+                      AND pg_get_constraintdef(oid) LIKE '%pr_review%'
+                ) THEN
+                    ALTER TABLE pr_lifecycle_jobs ADD CONSTRAINT pr_lifecycle_jobs_job_type_check
+                        CHECK (job_type IN ('ready_for_review', 'post_merge_verification', 'pr_review'));
+                END IF;
+            END $$;
+        """)
+        connection.execute("ALTER TABLE pr_lifecycle_jobs ADD COLUMN IF NOT EXISTS review_outcome TEXT")
+        connection.execute("ALTER TABLE pr_lifecycle_jobs ADD COLUMN IF NOT EXISTS review_url TEXT")
+        connection.execute(
+            "ALTER TABLE pr_lifecycle_jobs ADD COLUMN IF NOT EXISTS review_send_backs INTEGER NOT NULL DEFAULT 0"
+        )
+        connection.execute("""
+            DO $$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conrelid = 'pr_lifecycle_jobs'::regclass
+                      AND conname = 'pr_lifecycle_jobs_review_outcome_check'
+                ) THEN
+                    ALTER TABLE pr_lifecycle_jobs ADD CONSTRAINT pr_lifecycle_jobs_review_outcome_check
+                        CHECK (review_outcome IS NULL OR review_outcome IN ('changes_requested', 'approved_merged'));
+                END IF;
+            END $$;
+        """)
+
+
+def _field(kind: str, **kwargs) -> dict:
+    return {"type": kind, **kwargs}
+
+
+ACTOR = _field("string", minLength=1, maxLength=80, description="Lifecycle-Owner actor slug.")
+PR_NUMBER = _field("integer", minimum=1, maximum=2_147_483_647)
+JOB_TYPE = _field("string", enum=list(JOB_TYPES))
+IDENTITY = {
+    "actor": ACTOR,
+    "pr_number": PR_NUMBER,
+    "job_type": JOB_TYPE,
+}
+PROOF = {
+    **IDENTITY,
+    "worker_id": _field("string", enum=list(WORKER_IDS)),
+    "invocation_id": _field("string", minLength=1, maxLength=128),
+    "generation": _field("integer", minimum=1, maximum=9_223_372_036_854_775_807),
+    "head_sha": _field("string", pattern="^[0-9a-fA-F]{40}$",
+                       description="Exact claimed head or immutable merge SHA."),
+}
+CHECKPOINT = _field("string", maxLength=CHECKPOINT_MAX, description="Non-secret recovery note.")
+ACTION = _field("string", enum=["mark_ready", "mark_fixed", "sync_fork", "close_feedback"])
+
+
+def _tool(name, title, description, properties, required, read_only=False):
+    return dict(name=name, title=title, description=description, properties=properties,
+                required=tuple(required), read_only=read_only)
+
+
+TOOL_DEFINITIONS = [
+    _tool("list_pr_jobs", "List PR lifecycle jobs",
+          "List your own coordination records for an actor. Never store secrets in checkpoints.",
+          {"actor": ACTOR, "limit": _field("integer", minimum=1, maximum=200, default=50)},
+          ("actor",), True),
+    _tool("get_pr_job", "Get PR lifecycle job",
+          "Read your own PR coordination record; it is not proof of GitHub state.",
+          IDENTITY, IDENTITY, True),
+    _tool("claim_pr_job", "Claim PR lifecycle job",
+          "Atomically claim a verified eligible PR for 5 minutes (ready) or 15 minutes (post-merge or pr_review). "
+          "pr_review is claimed by the reviewer when a review round starts; actor is the reviewer actor. "
+          "A Cloud claim needs five minutes of eligibility. After lease expiry and action grace, an "
+          "unresolved action can be inherited only for reconciliation; do not blindly retry.",
+          {**IDENTITY, "feedback_id": PR_NUMBER,
+           "head_sha": _field("string", pattern="^[0-9a-fA-F]{40}$"),
+           "worker_id": PROOF["worker_id"], "invocation_id": PROOF["invocation_id"],
+           "eligible_at": _field("string", format="date-time",
+                                 description="UTC eligibility time verified from GitHub, not a hint to bypass CI.")},
+          (*IDENTITY, "feedback_id", "head_sha", "worker_id", "invocation_id", "eligible_at")),
+    _tool("renew_pr_claim", "Renew PR claim",
+          "Renew an unexpired claim for its job duration (5 minutes ready; 15 minutes post-merge) "
+          "using the exact claim proof.",
+          {**PROOF, "checkpoint": CHECKPOINT}, PROOF),
+    _tool("release_pr_claim", "Release PR claim",
+          "Release an unexpired claim with no unresolved action. Other workers can resume after reconciliation.",
+          {**PROOF, "checkpoint": CHECKPOINT}, PROOF),
+    _tool("complete_pr_job", "Complete PR job",
+          "Complete a verified job that has no unresolved action. Post-merge completion requires closed feedback. "
+          "A pr_review completion requires outcome changes_requested (the round is recorded as a send-back and "
+          "the job can be claimed again for the next round) or approved_merged, and may store review_url, the "
+          "https://github.com/Jayesh-Gaming-World/Game-Arena/pull/<pr_number> review or comment URL.",
+          {**PROOF, "checkpoint": CHECKPOINT,
+           "outcome": _field("string", enum=list(REVIEW_OUTCOMES),
+                             description="pr_review only. Required when completing a pr_review job."),
+           "review_url": _field("string", maxLength=REVIEW_URL_MAX,
+                                description="pr_review only. Safe GitHub pull request review/comment URL for this PR.")},
+          PROOF),
+    _tool("begin_pr_action", "Lock PR action",
+          "Reserve one external mutation before invoking the GitHub or Feedback connector. "
+          "An unresolved action remains reserved through recovery. Fork sync is exclusive per login.",
+          {**PROOF, "action": ACTION, "checkpoint": CHECKPOINT}, (*PROOF, "action")),
+    _tool("finish_pr_action", "Record verified PR action outcome",
+          "Clear only your exact in-flight action after independently verifying its outcome. "
+          "Never clear an uncertain action; the original invocation may finish after expiry only until fenced by takeover.",
+          {**PROOF, "action": ACTION, "checkpoint": CHECKPOINT,
+           "verified": _field("boolean", const=True, description="True only after verified outcome.")},
+          (*PROOF, "action", "verified")),
+    _tool("retry_pr_action", "Grant one verified-not-applied recovery retry",
+          "Only the acquired reconciliation generation may consume a single retry after independently "
+          "verifying that the inherited action was not applied. The existing action remains locked; "
+          "do not call begin_pr_action again. If the outcome is uncertain, stop.",
+          {**PROOF, "action": ACTION, "checkpoint": CHECKPOINT,
+           "verified_not_applied": _field("boolean", const=True,
+                                          description="True only after conclusive external read-back.")},
+          (*PROOF, "action", "verified_not_applied")),
+]
+_DEFINITIONS = {item["name"]: item for item in TOOL_DEFINITIONS}
+
+
+def _positive_int(value, field, maximum=2_147_483_647):
+    if type(value) is not int or not 1 <= value <= maximum:
+        raise LifecycleError(f"{field} must be a positive integer.")
+    return value
+
+
+def _choice(value, field, choices):
+    if not isinstance(value, str) or value not in choices:
+        raise LifecycleError(f"{field} must be one of: {', '.join(choices)}.")
+    return value
+
+
+def _actor(value):
+    try:
+        return normalize_actor_slug(value, "actor")
+    except ValueError as error:
+        raise LifecycleError(str(error)) from error
+
+
+def _sha(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", value):
+        raise LifecycleError("head_sha must be a 40-character Git commit SHA.")
+    return value.lower()
+
+
+def _invocation(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value):
+        raise LifecycleError("invocation_id must contain 1-128 identifier characters.")
+    return value
+
+
+def _eligible_at(value):
+    if not isinstance(value, str) or len(value) > 40 or "T" not in value:
+        raise LifecycleError("eligible_at must be an ISO-8601 UTC timestamp.")
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise LifecycleError("eligible_at must be an ISO-8601 UTC timestamp.") from error
+    if stamp.utcoffset() != timedelta(0):
+        raise LifecycleError("eligible_at must be an ISO-8601 UTC timestamp.")
+    return stamp.astimezone(timezone.utc)
+
+
+def _checkpoint(args):
+    if "checkpoint" not in args:
+        return None
+    value = args["checkpoint"]
+    if not isinstance(value, str) or len(value) > CHECKPOINT_MAX or "\x00" in value:
+        raise LifecycleError(f"checkpoint must be a string up to {CHECKPOINT_MAX} characters.")
+    return value
+
+
+def _serialize(row, *, own_proof=False):
+    if row is None:
+        return None
+    value = {"repository": REPOSITORY}
+    for key, item in row.items():
+        if key == "checkpoint_redacted":
+            continue
+        if key == "invocation_id" and not own_proof:
+            continue  # Other workers do not receive the original invocation proof.
+        value[key] = item.isoformat() if isinstance(item, datetime) else item
+    return value
+
+
+def _lock(connection):
+    # Clock is read *after* taking the lock, not at transaction start.
+    connection.execute("SELECT pg_advisory_xact_lock(%s, %s)", (LOCK_NAMESPACE, LOCK_KEY))
+    return connection.execute("SELECT clock_timestamp() AS now").fetchone()["now"]
+
+
+def _feedback_row(connection, feedback_id):
+    # Match the feedback MCP priority and shared id namespace.
+    row = connection.execute(
+        "SELECT status, fixer, fixer_actor FROM private_feedback WHERE id = %s FOR SHARE",
+        (feedback_id,),
+    ).fetchone()
+    if row is None:
+        row = connection.execute(
+            "SELECT status, fixer, fixer_actor FROM feedback WHERE id = %s FOR SHARE",
+            (feedback_id,),
+        ).fetchone()
+    return row
+
+
+def _feedback(connection, feedback_id, login, actor):
+    row = _feedback_row(connection, feedback_id)
+    if (row is None or (row["fixer"] or "").strip().casefold() != f"{login} (github)"
+            or (row["fixer_actor"] or "").strip().casefold() != actor):
+        raise LifecycleError("Feedback must be assigned to this GitHub login and fixer actor.")
+    return row["status"]
+
+
+def _review_feedback(connection, feedback_id, login):
+    """Authorize a pr_review writer and return (status, fixer login, fixer actor).
+
+    The reviewer is usually not the PR's lifecycle owner, so a review round may
+    be recorded by the repository maintainer login or by the feedback's own
+    fixer login. The stored actor is the reviewer actor supplied by the caller.
+    """
+    row = _feedback_row(connection, feedback_id)
+    if row is None:
+        raise LifecycleError("Feedback item not found.")
+    fixer = (row["fixer"] or "").strip().casefold()
+    if login not in MAINTAINER_LOGINS and fixer != f"{login} (github)":
+        raise LifecycleError("PR review jobs may be recorded by the maintainer or the feedback fixer.")
+    fixer_login = fixer[:-len(" (github)")] if fixer.endswith(" (github)") else None
+    return row["status"], fixer_login, (row["fixer_actor"] or "").strip().casefold() or None
+
+
+def _review_url(value, pr_number):
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > REVIEW_URL_MAX:
+        raise LifecycleError("review_url must be a GitHub pull request URL for this repository.")
+    match = _REVIEW_URL.fullmatch(value)
+    if match is None or int(match.group(1)) != pr_number:
+        raise LifecycleError(
+            f"review_url must be an https://github.com/{REPOSITORY}/pull/{pr_number} URL."
+        )
+    return value
+
+
+def _get(connection, pr_number, job_type):
+    return connection.execute(
+        "SELECT * FROM pr_lifecycle_jobs WHERE pr_number = %s AND job_type = %s",
+        (pr_number, job_type),
+    ).fetchone()
+
+
+def _owned(row, login, actor):
+    if row is None or row["owner_login"] != login or row["actor"] != actor:
+        raise LifecycleError("No matching PR job for this GitHub login and actor.")
+
+
+def _active(row, now):
+    return row["lease_expires_at"] is not None and row["lease_expires_at"] > now
+
+
+def _denied(reason, row=None):
+    return {"acquired": False, "reason": reason, "job": _serialize(row)}
+
+
+def _action_eligible(action, status):
+    return (
+        (action in ("mark_ready", "mark_fixed") and status == "in_progress")
+        or (action in ("sync_fork", "close_feedback") and status == "fixed")
+    )
+
+
+def _action_reconcilable(action, status):
+    return _action_eligible(action, status) or (
+        action in ("mark_ready", "mark_fixed") and status in ("fixed", "closed")
+    ) or (
+        action in ("sync_fork", "close_feedback") and status == "closed"
+    )
+
+
+def _claim_review(connection, login, actor, pr_number, row, status, head_sha,
+                  worker, invocation, eligible, now, feedback_id):
+    """Claim the next review round. Rounds are sequential generations of one row."""
+    if row is not None and row["active_action"]:
+        raise LifecycleError("Reconcile the active action on its exact claimed revision first.")
+    if row is not None and _active(row, now):
+        if (row["worker_id"], row["invocation_id"]) == (worker, invocation) and row["head_sha"] == head_sha:
+            return {"acquired": True, "reason": "already_acquired", "job": _serialize(row, own_proof=True)}
+        return _denied("busy", row)
+    if row is not None and row["completed_at"] is not None and row["review_outcome"] == "approved_merged":
+        return _denied("completed", row)
+    if status not in ("in_progress", "fixed"):
+        raise LifecycleError("Feedback status is not eligible for this job type.")
+    if row is not None and row["completed_at"] is not None and eligible <= row["completed_at"]:
+        raise LifecycleError("New review round must have fresh eligibility evidence.")
+    if row is not None and row["completed_at"] is None:
+        # An expired, unfinished round is resumed rather than counted as a new round.
+        eligible = row["eligible_at"] if row["head_sha"] == head_sha else eligible
+    if worker == "cloud-standby" and now - eligible < timedelta(seconds=CLOUD_DELAY_SECONDS):
+        return _denied("too_soon", row)
+    expires = now + timedelta(seconds=LEASE_SECONDS[REVIEW])
+    if row is None:
+        row = connection.execute("""
+            INSERT INTO pr_lifecycle_jobs
+                (pr_number, job_type, feedback_id, owner_login, actor, head_sha, eligible_at,
+                 generation, worker_id, invocation_id, lease_expires_at, claimed_at, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s, %s)
+            RETURNING *
+        """, (pr_number, REVIEW, feedback_id, login, actor, head_sha, eligible,
+              worker, invocation, expires, now, now)).fetchone()
+        return {"acquired": True, "reason": "acquired", "job": _serialize(row, own_proof=True)}
+    new_round = row["completed_at"] is not None
+    row = connection.execute("""
+        UPDATE pr_lifecycle_jobs
+           SET head_sha = %s, eligible_at = %s,
+               generation = generation + %s,
+               owner_login = %s, actor = %s,
+               worker_id = %s, invocation_id = %s, lease_expires_at = %s,
+               claimed_at = %s, last_renewed_at = NULL,
+               completed_at = NULL,
+               review_outcome = CASE WHEN %s THEN NULL ELSE review_outcome END,
+               review_url = CASE WHEN %s THEN NULL ELSE review_url END,
+               checkpoint = CASE WHEN %s THEN NULL ELSE checkpoint END,
+               updated_at = %s
+         WHERE pr_number = %s AND job_type = %s
+         RETURNING *
+    """, (head_sha, eligible, 1 if new_round else 0, login, actor, worker, invocation, expires,
+          now, new_round, new_round, new_round, now, pr_number, REVIEW)).fetchone()
+    return {"acquired": True, "reason": "acquired", "job": _serialize(row, own_proof=True)}
+
+
+def _claim(connection, login, actor, pr_number, job_type, args):
+    feedback_id = _positive_int(args["feedback_id"], "feedback_id")
+    head_sha = _sha(args["head_sha"])
+    worker = _choice(args["worker_id"], "worker_id", WORKER_IDS)
+    invocation = _invocation(args["invocation_id"])
+    eligible = _eligible_at(args["eligible_at"])
+    now = _lock(connection)
+    if eligible > now:
+        raise LifecycleError("eligible_at cannot be in the future.")
+    rows = connection.execute(
+        "SELECT * FROM pr_lifecycle_jobs WHERE pr_number = %s", (pr_number,)
+    ).fetchall()
+    if job_type != REVIEW:
+        status = _feedback(connection, feedback_id, login, actor)
+    row = None
+    ready_job = None
+    review = None
+    for other in rows:
+        if other["feedback_id"] != feedback_id:
+            raise LifecycleError("PR is already associated with a different feedback item.")
+        if other["job_type"] == REVIEW:
+            # A review row belongs to the reviewer, not the lifecycle owner, and
+            # never makes the PR busy for the contributor's ready/post-merge jobs.
+            if other["job_type"] == job_type:
+                row = other
+            else:
+                review = other
+            continue
+        if job_type == REVIEW:
+            if other["job_type"] == READY:
+                ready_job = other
+            continue
+        _owned(other, login, actor)
+        if other["job_type"] == job_type:
+            row = other
+        elif other["active_action"] or _active(other, now):
+            return _denied("pr_busy")
+    if row is not None and job_type != REVIEW:
+        _owned(row, login, actor)
+
+    if job_type == REVIEW:
+        status, _, _ = _review_feedback(connection, feedback_id, login)
+        return _claim_review(connection, login, actor, pr_number, row, status, head_sha,
+                             worker, invocation, eligible, now, feedback_id)
+
+    eligible_statuses = ("in_progress",) if job_type == "ready_for_review" else ("in_progress", "fixed")
+    changed_revision = row is not None and row["head_sha"] != head_sha
+    # Actions remain exactly pinned through an interrupted claim. A new
+    # generation inherits the reservation, not permission to mutate again.
+    if row is not None and row["active_action"]:
+        if changed_revision:
+            raise LifecycleError("Reconcile the active action on its exact claimed revision first.")
+        if not _action_reconcilable(row["active_action"], status):
+            raise LifecycleError("Feedback status is not eligible for this action recovery.")
+        if _active(row, now):
+            if (row["worker_id"], row["invocation_id"]) == (worker, invocation):
+                reason = ("reconcile_action" if row["action_started_generation"] is not None
+                          and row["generation"] > row["action_started_generation"] else "already_acquired")
+                return {"acquired": True, "reason": reason, "job": _serialize(row, own_proof=True)}
+            return _denied("action_in_flight", row)
+        grace_ends = row["action_started_at"] + timedelta(seconds=ACTION_GRACE_SECONDS[job_type])
+        if now < grace_ends:
+            return _denied("action_in_flight", row)
+        eligible = row["eligible_at"]
+        if worker == "cloud-standby" and now - eligible < timedelta(seconds=CLOUD_DELAY_SECONDS):
+            return _denied("too_soon", row)
+        row = connection.execute("""
+            UPDATE pr_lifecycle_jobs SET generation = generation + 1,
+                worker_id = %s, invocation_id = %s, lease_expires_at = %s,
+                claimed_at = %s, last_renewed_at = NULL,
+                action_started_generation = COALESCE(action_started_generation, generation),
+                updated_at = %s
+            WHERE pr_number = %s AND job_type = %s RETURNING *
+        """, (worker, invocation, now + timedelta(seconds=LEASE_SECONDS[job_type]),
+              now, now, pr_number, job_type)).fetchone()
+        return {"acquired": True, "reason": "reconcile_action", "job": _serialize(row, own_proof=True)}
+
+    if status not in eligible_statuses:
+        # A verified finish may have been persisted just before a crash;
+        # let the exact existing job acquire for final bookkeeping only.
+        if not (row is not None and not changed_revision
+                and ((job_type == "ready_for_review" and status in ("fixed", "closed")
+                      and row["last_verified_action"] == "mark_ready")
+                     or (job_type == "post_merge_verification" and status == "closed"
+                         and row["last_verified_action"] == "close_feedback"))):
+            raise LifecycleError("Feedback status is not eligible for this job type.")
+
+    if row is not None:
+        if changed_revision and job_type == "post_merge_verification":
+            raise LifecycleError("Post-merge job is bound to its original merge revision.")
+        if _active(row, now):
+            same_invocation = (row["worker_id"], row["invocation_id"]) == (worker, invocation)
+            if not same_invocation:
+                return _denied("busy", row)
+            if not changed_revision:
+                return {"acquired": True, "reason": "already_acquired", "job": _serialize(row, own_proof=True)}
+            # The current ready invocation may supersede its own claim
+            # after a GitHub head change, clearing all old evidence below.
+        if row["completed_at"] is not None:
+            # A PR sent back by review can be converted to draft and marked ready
+            # again on the same head (for example after a review-only fix round).
+            sent_back = (
+                job_type == READY and not changed_revision and review is not None
+                and review["review_outcome"] == "changes_requested"
+                and review["completed_at"] is not None
+                and review["completed_at"] >= row["completed_at"]
+            )
+            if job_type != "ready_for_review" or not (changed_revision or sent_back):
+                return _denied("completed", row)
+            if eligible <= row["completed_at"]:
+                raise LifecycleError("New ready revision must have fresh eligibility evidence.")
+            if sent_back and eligible <= review["completed_at"]:
+                raise LifecycleError("New ready round must have eligibility evidence after the review send-back.")
+        if not changed_revision:
+            eligible = row["eligible_at"]
+    if worker == "cloud-standby" and now - eligible < timedelta(seconds=CLOUD_DELAY_SECONDS):
+        return _denied("too_soon", row)
+    expires = now + timedelta(seconds=LEASE_SECONDS[job_type])
+    if row is None:
+        row = connection.execute("""
+            INSERT INTO pr_lifecycle_jobs
+                (pr_number, job_type, feedback_id, owner_login, actor, head_sha, eligible_at,
+                 generation, worker_id, invocation_id, lease_expires_at, claimed_at, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s, %s)
+            RETURNING *
+        """, (pr_number, job_type, feedback_id, login, actor, head_sha, eligible,
+              worker, invocation, expires, now, now)).fetchone()
+    else:
+        checkpoint = None if changed_revision else row["checkpoint"]
+        verified = None if changed_revision else row["last_verified_action"]
+        row = connection.execute("""
+            UPDATE pr_lifecycle_jobs
+               SET head_sha = %s, eligible_at = %s, generation = generation + 1,
+                   worker_id = %s, invocation_id = %s, lease_expires_at = %s,
+                   claimed_at = %s, last_renewed_at = NULL,
+                   completed_at = NULL, checkpoint = %s, last_verified_action = %s,
+                   action_retry_granted = %s, updated_at = %s
+             WHERE pr_number = %s AND job_type = %s
+             RETURNING *
+        """, (head_sha, eligible, worker, invocation, expires, now, checkpoint, verified,
+              False if changed_revision else row["action_retry_granted"], now,
+              pr_number, job_type)).fetchone()
+    return {"acquired": True, "reason": "acquired", "job": _serialize(row, own_proof=True)}
+
+def _mutate(connection, name, login, actor, pr_number, job_type, args):
+    worker = _choice(args["worker_id"], "worker_id", WORKER_IDS)
+    invocation = _invocation(args["invocation_id"])
+    generation = _positive_int(args["generation"], "generation", 9_223_372_036_854_775_807)
+    head_sha = _sha(args["head_sha"])
+    checkpoint = _checkpoint(args)
+    # Sanitize once while the writer's proof is known, including final writes
+    # during release/completion. A takeover can then retain the note safely.
+    if checkpoint is not None:
+        checkpoint = checkpoint.replace(invocation, "[redacted]")
+    now = _lock(connection)
+    row = _get(connection, pr_number, job_type)
+    if job_type == REVIEW:
+        if row is None or row["owner_login"] != login:
+            raise LifecycleError("No matching PR job for this GitHub login and actor.")
+        status, _, _ = _review_feedback(connection, row["feedback_id"], login)
+    else:
+        _owned(row, login, actor)
+    if job_type != REVIEW and ("outcome" in args or "review_url" in args):
+        raise LifecycleError("outcome and review_url apply only to pr_review jobs.")
+    if (row["worker_id"], row["invocation_id"], row["generation"], row["head_sha"]) != (
+        worker, invocation, generation, head_sha
+    ):
+        raise LifecycleError("Claim proof is stale or incorrect.")
+    if job_type != REVIEW:
+        status = _feedback(connection, row["feedback_id"], login, actor)
+    # Finish is the sole expired-lease exception. Once takeover increments
+    # the generation, the previous invocation is fenced even from finish.
+    if name != "finish_pr_action" and not _active(row, now):
+        raise LifecycleError("Lease has expired; stop writing and reconcile.")
+    if name == "begin_pr_action":
+        action = _choice(args["action"], "action", ACTIONS[job_type])
+        if row["active_action"]:
+            raise LifecycleError("An action is already in flight; reconcile without repeating it.")
+        if not _action_eligible(action, status):
+            raise LifecycleError("Feedback status is not eligible for this action.")
+        if action == "sync_fork":
+            existing = connection.execute(
+                "SELECT 1 FROM pr_lifecycle_jobs WHERE owner_login = %s AND active_action = 'sync_fork'",
+                (login,),
+            ).fetchone()
+            if existing:
+                raise LifecycleError("Fork sync is already locked for this contributor.")
+        row = connection.execute("""
+            UPDATE pr_lifecycle_jobs SET active_action = %s, action_started_at = %s,
+                action_started_generation = generation, action_retry_granted = FALSE,
+                checkpoint = COALESCE(%s, checkpoint),
+                checkpoint_redacted = checkpoint_redacted OR %s, updated_at = %s
+            WHERE pr_number = %s AND job_type = %s RETURNING *
+        """, (action, now, checkpoint, checkpoint is not None, now, pr_number, job_type)).fetchone()
+    elif name == "retry_pr_action":
+        action = _choice(args["action"], "action", ACTIONS[job_type])
+        if args["verified_not_applied"] is not True:
+            raise LifecycleError("verified_not_applied must be true after conclusive read-back.")
+        if row["active_action"] != action:
+            raise LifecycleError("This action is not inherited; no retry granted.")
+        if row["action_started_generation"] is None or generation <= row["action_started_generation"]:
+            raise LifecycleError("Only a reconciliation generation can request a recovery retry.")
+        if row["action_retry_granted"]:
+            raise LifecycleError("The one recovery retry was already granted; escalate uncertainty.")
+        if not _action_eligible(action, status):
+            raise LifecycleError("Feedback status does not permit retry; reconcile the external outcome.")
+        row = connection.execute("""
+            UPDATE pr_lifecycle_jobs SET action_retry_granted = TRUE, action_started_at = %s,
+                lease_expires_at = %s, last_renewed_at = %s, checkpoint = COALESCE(%s, checkpoint),
+                checkpoint_redacted = checkpoint_redacted OR %s, updated_at = %s
+            WHERE pr_number = %s AND job_type = %s RETURNING *
+        """, (now, now + timedelta(seconds=LEASE_SECONDS[job_type]), now, checkpoint, checkpoint is not None, now,
+              pr_number, job_type)).fetchone()
+    elif name == "finish_pr_action":
+        action = _choice(args["action"], "action", ACTIONS[job_type])
+        if args["verified"] is not True:
+            raise LifecycleError("verified must be true after observing the exact external outcome.")
+        if row["active_action"] != action:
+            raise LifecycleError("This action is not in flight; reconcile the current record.")
+        if ((action == "mark_fixed" and status not in ("fixed", "closed"))
+                or (action == "close_feedback" and status != "closed")):
+            raise LifecycleError("Feedback outcome has not been verified; action remains locked.")
+        row = connection.execute("""
+            UPDATE pr_lifecycle_jobs SET active_action = NULL, action_started_at = NULL,
+                action_started_generation = NULL, last_verified_action = %s, checkpoint = COALESCE(%s, checkpoint),
+                checkpoint_redacted = checkpoint_redacted OR %s, updated_at = %s
+            WHERE pr_number = %s AND job_type = %s RETURNING *
+        """, (action, checkpoint, checkpoint is not None, now, pr_number, job_type)).fetchone()
+    elif name == "renew_pr_claim":
+        if status not in ("in_progress", "fixed", "closed"):
+            raise LifecycleError("Feedback status is not eligible to renew.")
+        row = connection.execute("""
+            UPDATE pr_lifecycle_jobs SET lease_expires_at = %s, last_renewed_at = %s,
+                checkpoint = COALESCE(%s, checkpoint),
+                checkpoint_redacted = checkpoint_redacted OR %s, updated_at = %s
+            WHERE pr_number = %s AND job_type = %s RETURNING *
+        """, (now + timedelta(seconds=LEASE_SECONDS[job_type]), now, checkpoint, checkpoint is not None, now, pr_number, job_type)).fetchone()
+    else:
+        if row["active_action"]:
+            raise LifecycleError("Cannot release or complete an unresolved action.")
+        if name == "complete_pr_job" and job_type == REVIEW:
+            outcome = _choice(args.get("outcome"), "outcome", REVIEW_OUTCOMES)
+            review_url = _review_url(args.get("review_url"), pr_number)
+            if status not in ("in_progress", "fixed", "closed"):
+                raise LifecycleError("Feedback status is not eligible to complete.")
+            row = connection.execute("""
+                UPDATE pr_lifecycle_jobs SET worker_id = NULL, invocation_id = NULL,
+                    lease_expires_at = NULL, claimed_at = NULL, last_renewed_at = NULL, completed_at = %s,
+                    review_outcome = %s, review_url = COALESCE(%s, review_url),
+                    review_send_backs = review_send_backs + %s,
+                    checkpoint = COALESCE(%s, checkpoint),
+                    checkpoint_redacted = checkpoint_redacted OR %s, updated_at = %s
+                WHERE pr_number = %s AND job_type = %s RETURNING *
+            """, (now, outcome, review_url, 1 if outcome == "changes_requested" else 0,
+                  checkpoint, checkpoint is not None, now, pr_number, REVIEW)).fetchone()
+            return {"job": _serialize(row, own_proof=True)}
+        if name == "complete_pr_job":
+            if job_type == "post_merge_verification" and status != "closed":
+                raise LifecycleError("Post-merge completion requires closed feedback.")
+            if job_type == "ready_for_review":
+                if status not in ("in_progress", "fixed", "closed"):
+                    raise LifecycleError("Feedback status is not eligible to complete.")
+                if row["last_verified_action"] != "mark_ready":
+                    raise LifecycleError("Ready completion requires a verified mark_ready action.")
+        row = connection.execute("""
+            UPDATE pr_lifecycle_jobs SET worker_id = NULL, invocation_id = NULL,
+                lease_expires_at = NULL, claimed_at = NULL, last_renewed_at = NULL, completed_at = %s,
+                checkpoint = COALESCE(%s, checkpoint),
+                checkpoint_redacted = checkpoint_redacted OR %s, updated_at = %s
+            WHERE pr_number = %s AND job_type = %s RETURNING *
+        """, (now if name == "complete_pr_job" else None, checkpoint, checkpoint is not None, now,
+              pr_number, job_type)).fetchone()
+    return {"job": _serialize(row, own_proof=True)}
+
+
+# close_feedback enforcement -------------------------------------------------
+# A PR-backed report may only be closed by the worker that holds (or has
+# completed) the PR's post_merge_verification claim. pr_details is free text, so
+# PR links are recognized from GitHub pull URLs and "PR #N" / "pull request N"
+# mentions, plus "#N" continuations such as "PR #36 / #39".
+_PR_URL = re.compile(r"github\.com/[\w.-]+/[\w.-]+/pull/(\d{1,10})\b", re.IGNORECASE)
+_PR_LABEL = re.compile(
+    r"\b(?:PR|pull[ -]request)s?\s*#?\s*(\d{1,10})((?:\s*(?:/|,|&|and)\s*#\s*\d{1,10})*)",
+    re.IGNORECASE,
+)
+_PR_CONTINUATION = re.compile(r"#\s*(\d{1,10})")
+CLAIM_ID_MAX = 9_223_372_036_854_775_807
+
+
+def linked_pr_numbers(*texts: object) -> set[int]:
+    """Pull request numbers referenced by feedback pr_details text."""
+    found: set[int] = set()
+    for text in texts:
+        if not isinstance(text, str):
+            continue
+        for match in _PR_URL.finditer(text):
+            found.add(int(match.group(1)))
+        for match in _PR_LABEL.finditer(text):
+            found.add(int(match.group(1)))
+            found.update(int(item) for item in _PR_CONTINUATION.findall(match.group(2) or ""))
+    return {number for number in found if number > 0}
+
+
+def _claim_required(detail: str) -> LifecycleError:
+    return LifecycleError(
+        f"Cannot close this PR-backed feedback: {detail}. Claim the PR's post_merge_verification job "
+        "with claim_pr_job first, keep the lease renewed while verifying, then call close_feedback "
+        "with claim_id set to the generation returned by claim_pr_job."
+    )
+
+
+def validate_close_claim_id(value: object) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or not 1 <= value <= CLAIM_ID_MAX:
+        raise LifecycleError("claim_id must be the positive integer generation returned by claim_pr_job.")
+    return value
+
+
+def _stored_report(connection, feedback_id: int):
+    for table in ("private_feedback", "feedback"):
+        row = connection.execute(
+            f"SELECT status, pr_details, fixer_actor FROM {table} WHERE id = %s FOR SHARE",
+            (feedback_id,),
+        ).fetchone()
+        if row is not None:
+            return row
+    return None
+
+
+def require_post_merge_claim_to_close(feedback_id: int, login: str, pr_details: object,
+                                     claim_id: object = None) -> None:
+    """Reject closing a PR-backed report unless its post-merge claim is valid.
+
+    A report is PR-backed when its stored or newly supplied pr_details references a
+    pull request, or when a post_merge_verification job is recorded for it. Such a
+    report may be closed only when that job is completed, or is held by this GitHub
+    login with an unexpired lease. When claim_id is supplied it must equal the job's
+    current generation, so a superseded (fenced) claim is rejected. Reports without
+    any linked PR are not gated. A missing report is left to the normal not-found path.
+    """
+    claim_id = validate_close_claim_id(claim_id)
+    login = (login or "").strip().casefold()
+    with get_connection() as connection:
+        now = _lock(connection)
+        report = _stored_report(connection, feedback_id)
+        if report is None:
+            return
+        prs = linked_pr_numbers(report["pr_details"], pr_details)
+        jobs = connection.execute(
+            """
+            SELECT * FROM pr_lifecycle_jobs
+            WHERE job_type = 'post_merge_verification'
+              AND (feedback_id = %s OR pr_number = ANY(%s))
+            ORDER BY pr_number
+            """,
+            (feedback_id, sorted(prs)),
+        ).fetchall()
+        own = [job for job in jobs if job["feedback_id"] == feedback_id]
+        if not prs and not own:
+            return
+        if not own:
+            if jobs:
+                raise _claim_required("the linked PR's post_merge_verification job belongs to a different feedback item")
+            listed = ", ".join(f"#{number}" for number in sorted(prs))
+            raise _claim_required(f"no post_merge_verification job exists for PR {listed}")
+        problems = []
+        for job in own:
+            label = f"PR #{job['pr_number']}"
+            if job["owner_login"] != login:
+                problems.append(f"the {label} post_merge_verification job is owned by another contributor")
+                continue
+            fixer_actor = (report["fixer_actor"] or "").strip().casefold()
+            if fixer_actor and job["actor"] != fixer_actor:
+                problems.append(f"the {label} post_merge_verification job belongs to a different fixer actor")
+                continue
+            if claim_id is not None and job["generation"] != claim_id:
+                problems.append(f"claim_id is stale or does not match the current {label} claim generation")
+                continue
+            if job["completed_at"] is not None or _active(job, now):
+                return
+            if job["worker_id"] is None:
+                problems.append(f"the {label} post_merge_verification job is not currently claimed")
+            else:
+                problems.append(f"the {label} post_merge_verification lease has expired")
+        raise _claim_required("; ".join(problems))
+
+
+def _review_visible_to_owner(connection, review, login, actor):
+    """The PR lifecycle owner may read (not mutate) the review row of its own PR."""
+    owners = connection.execute(
+        "SELECT owner_login, actor FROM pr_lifecycle_jobs WHERE pr_number = %s AND job_type <> %s",
+        (review["pr_number"], REVIEW),
+    ).fetchall()
+    if any(owner["owner_login"] == login and owner["actor"] == actor for owner in owners):
+        return True
+    try:
+        _feedback(connection, review["feedback_id"], login, actor)
+        return True
+    except LifecycleError:
+        return False
+
+
+def dispatch(name: str, args: dict, login: str) -> dict:
+    """Route an MCP call under the already authenticated, approved GitHub login."""
+    definition = _DEFINITIONS.get(name)
+    if definition is None or not isinstance(args, dict):
+        raise LifecycleError("Unknown PR lifecycle call.")
+    unknown = set(args) - set(definition["properties"])
+    missing = set(definition["required"]) - set(args)
+    if unknown:
+        raise LifecycleError("Unknown PR lifecycle argument.")
+    if missing:
+        raise LifecycleError("Missing argument: " + ", ".join(sorted(missing)))
+    if not isinstance(login, str) or not login.strip():
+        raise LifecycleError("Authenticated GitHub login required.")
+    login = login.strip().casefold()
+    actor = _actor(args["actor"])
+    with get_connection() as connection:
+        if name == "list_pr_jobs":
+            limit = _positive_int(args.get("limit", 50), "limit", 200)
+            rows = connection.execute("""
+                SELECT * FROM pr_lifecycle_jobs WHERE owner_login = %s AND actor = %s
+                ORDER BY updated_at DESC, pr_number, job_type LIMIT %s
+            """, (login, actor, limit)).fetchall()
+            return {"jobs": [_serialize(row) for row in rows]}
+        pr_number = _positive_int(args["pr_number"], "pr_number")
+        job_type = _choice(args["job_type"], "job_type", JOB_TYPES)
+        if name == "get_pr_job":
+            row = _get(connection, pr_number, job_type)
+            if row is not None and job_type == REVIEW:
+                if row["owner_login"] != login and not _review_visible_to_owner(connection, row, login, actor):
+                    row = None
+            elif row is not None and (row["owner_login"] != login or row["actor"] != actor):
+                row = None
+            return {"job": _serialize(row)}
+        if name == "claim_pr_job":
+            return _claim(connection, login, actor, pr_number, job_type, args)
+        return _mutate(connection, name, login, actor, pr_number, job_type, args)

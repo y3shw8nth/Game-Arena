@@ -11,6 +11,7 @@ import {
   snowCapA,
   snowCapB,
 } from "./winterArt";
+import { useGraphicsQuality } from "./graphicsQuality";
 
 type OrnamentTint = "red" | "blue" | "green";
 
@@ -28,6 +29,9 @@ const ORNAMENT_ART = {
 };
 
 const BEAM_RATIO = 2880 / 625;
+// Smaller copies for Medium, built by tools/build-medium-art.py.
+const mediumBackdrop = require("../assets/winter/medium/night-backdrop.webp");
+const mediumBeam = require("../assets/winter/medium/snow-beam.webp");
 // Share of the beam art's height that its lowest hanging decoration reaches.
 const BEAM_DROP = 0.54;
 export const TITLE_RATIO = 1600 / 257;
@@ -172,8 +176,9 @@ function ornamentSpots(width: number, beamBottom: number, maxBottom: number): Or
   return spots;
 }
 
-export function winterArenaLayout(width: number, height = 800) {
-  // Always two rows of four games; "compact" only tunes chrome on narrow screens.
+export function winterArenaLayout(width: number, height = 800, gameCount = 12) {
+  const columns = Platform.OS === "web" && width < 640 && height >= width ? 2 : 4;
+  const rows = Math.max(1, Math.ceil(gameCount / columns));
   const compact = width < 640;
   const narrow = width < 480;
   const short = height < 520;
@@ -200,18 +205,17 @@ export function winterArenaLayout(width: number, height = 800) {
   const welcomeSize = Math.round(clamp(titleSize * 0.3, 13, 60));
   const welcomeLine = Math.round(welcomeSize * 1.3) + 2;
 
-  const feedbackScale = clamp(scale, 0.72, 2.6);
-  const feedbackHeight = Math.round(clamp(58 * feedbackScale, short ? 38 : 46, 150));
-  const bottomPad = Math.round(clamp(10 * scale, short ? 4 : 6, 28));
-  // Extra breathing room between the bottom row of game cards and the Feedback bar.
-  const feedbackGap = Math.round(clamp(26 * scale, short ? 12 : 18, 64));
+  // The footer sits outside the scrollable grid. Narrow screens put the
+  // build status above the buttons, leaving the actions together.
+  const footerHeight = Platform.OS === "web" && width < 640 ? 88 : 48;
+  const bottomPad = Math.round(clamp(10 * scale, 6, 24));
 
-  const cardWidth = Math.floor((width - sidePad * 2 - gridGap * 3) / 4);
+  const cardWidth = Math.floor((width - sidePad * 2 - gridGap * (columns - 1)) / columns);
 
   // Card chrome scales with the card itself.
   // Card labels are sized to fit the longest game name (~7.9x its font size in bold), so fit it to the card.
   const labelFont =
-    Math.round(clamp(Math.min(Math.max(cardWidth * 0.072, 9), (cardWidth - 10) / 7.9), 7, 44) * 10) / 10;
+    Math.round(clamp(Math.min(Math.max(cardWidth * 0.072, columns === 2 ? 13 : 9), (cardWidth - 10) / 7.9), 7, 44) * 10) / 10;
   const labelPadV = Math.round(clamp(cardWidth * 0.026, 3, 18));
   const labelHeight = Math.round(labelFont * 1.3 + labelPadV * 2 + 2);
   const cardRadius = Math.round(clamp(cardWidth * 0.05, 8, 34));
@@ -229,22 +233,24 @@ export function winterArenaLayout(width: number, height = 800) {
   const contentTop = Math.max(dockBottom, beamBottom + (short ? 4 : Math.round(clamp(6 * scale, 4, 18))));
 
   // Room above the grid where corner ornaments may hang.
-  const gridTop = contentTop + welcomeLine + titleSize + titleGap * 2;
+  const shopHeight = 44; // Lobby Shop & Inventory entry, including its touch target.
+  const gridTop = contentTop + welcomeLine + titleSize + shopHeight + titleGap * 3;
   const ornaments = ornamentSpots(width, beamBottom, gridTop - 4);
   const trimHeight = Math.max(beamHeight, contentTop, ...ornaments.map((spot) => spot.top + spot.size * 1.25));
 
-  // The web lobby pads at least 34px at the bottom for the build badge, so reserve it here too;
-  // otherwise short screens squeeze the cards into the feedback bar.
-  const reservedBottom = Platform.OS === "web" ? Math.max(34, bottomPad) : bottomPad;
   const reserved =
-    contentTop + welcomeLine + titleSize + titleGap * 2 + feedbackGap + gridGap + feedbackHeight + reservedBottom;
-  const available = Math.max(60, height - reserved);
-  const rowSpace = Math.floor(available / 2);
+    contentTop + welcomeLine + titleSize + shopHeight + titleGap * 3 + gridGap * (rows - 1) + bottomPad;
+  const available = Math.max(60, height - reserved - footerHeight);
+  const rowSpace = Math.floor(available / rows);
   // Keep cards nicely proportioned: never much taller than wide, and never a thin strip.
   const maxRatio = narrow ? 2.2 : width < 820 && height > width ? 1.65 : 1.12;
-  const cardHeight = Math.max(56, Math.min(rowSpace, Math.round(cardWidth * maxRatio)));
+  // Keep the top badges above the label even in a wide, shallow window.
+  const badgeAndTitle = 33 + Math.round(labelFont * 1.3) + labelPadV;
+  const cardHeight = Math.max(columns === 2 ? 84 : 56, badgeAndTitle, Math.min(rowSpace, Math.round(cardWidth * maxRatio)));
 
   return {
+    minimumContentHeight: reserved - contentTop + rows * cardHeight,
+    columns,
     compact,
     narrow,
     scale,
@@ -256,9 +262,7 @@ export function winterArenaLayout(width: number, height = 800) {
     titleSize,
     titleGap,
     gridGap,
-    feedbackHeight,
-    feedbackScale,
-    feedbackGap,
+    footerHeight,
     bottomPad,
     cardWidth,
     cardHeight,
@@ -279,6 +283,8 @@ export function winterArenaLayout(width: number, height = 800) {
 
 /** Snow lying along the top edge of a game tile. */
 export function TileSnow({ index, height }: { index: number; height?: number }) {
+  // Medium leaves out the snow caps.
+  if (useGraphicsQuality().medium) return null;
   return (
     <Image
       source={index % 2 ? snowCapB : snowCapA}
@@ -290,11 +296,14 @@ export function TileSnow({ index, height }: { index: number; height?: number }) 
 }
 
 export function WinterArenaBackdrop() {
+  const { low, medium } = useGraphicsQuality();
+  // Data Saver: the screen's CSS gradient is the whole backdrop.
+  if (low) return null;
   return (
     <View pointerEvents="none" style={[StyleSheet.absoluteFill, styles.clip]}>
-      <Image source={nightBackdrop} resizeMode="cover" style={styles.wood} accessibilityIgnoresInvertColors />
+      <Image source={medium ? mediumBackdrop : nightBackdrop} resizeMode="cover" style={styles.wood} accessibilityIgnoresInvertColors />
       <View nativeID="arena-vignette" style={StyleSheet.absoluteFill} />
-      {SNOWFLAKES.map((flake) => (
+      {medium ? null : SNOWFLAKES.map((flake) => (
         <Snowflake key={`${flake.left}-${flake.delay}`} {...flake} />
       ))}
     </View>
@@ -304,6 +313,9 @@ export function WinterArenaBackdrop() {
 export function WinterArenaTrim() {
   const { width, height } = useWindowDimensions();
   const layout = winterArenaLayout(width, height);
+  const { low, medium } = useGraphicsQuality();
+  // Keep the same clearance for the header chips, without the beam or ornaments.
+  if (low) return <View style={{ height: layout.contentTop }} pointerEvents="none" />;
 
   return (
     <View
@@ -317,18 +329,23 @@ export function WinterArenaTrim() {
       ]}
     >
       {/* Side drops come first, so their cords run up behind the snowy beam. */}
-      {layout.ornaments.map((spot, index) => (
+      {medium ? null : layout.ornaments.map((spot, index) => (
         <View
           key={`${spot.tint}-${index}`}
           {...({ dataSet: { part: "ornament" } } as object)}
-          style={[StyleSheet.absoluteFill, { transformOrigin: `${spot.left + spot.size / 2}px 0px` }]}
+          // Rotate only this drop. Rotating a full-width layer widens the document.
+          style={{
+            position: "absolute", top: 0, left: spot.left,
+            width: spot.size, height: spot.top + spot.size * 1.25,
+            transformOrigin: `${spot.size / 2}px 0px`,
+          }}
         >
-          <View style={[styles.cord, { left: spot.left + spot.size / 2 - 1, height: spot.top + spot.size * 0.1 }]} />
+          <View style={[styles.cord, { left: spot.size / 2 - 1, height: spot.top + spot.size * 0.1 }]} />
           <Image
             source={ORNAMENT_ART[spot.tint]}
             resizeMode="contain"
             accessibilityIgnoresInvertColors
-            style={[styles.ornament, { left: spot.left, top: spot.top, width: spot.size, height: spot.size * 1.25 }]}
+            style={[styles.ornament, { left: 0, top: spot.top, width: spot.size, height: spot.size * 1.25 }]}
           />
         </View>
       ))}
@@ -337,7 +354,7 @@ export function WinterArenaTrim() {
         {Array.from({ length: Math.ceil(width / (layout.beamHeight * BEAM_RATIO)) | 1 }, (_, index) => (
           <Image
             key={index}
-            source={snowBeamArt}
+            source={medium ? mediumBeam : snowBeamArt}
             resizeMode="stretch"
             style={{ width: layout.beamHeight * BEAM_RATIO, height: layout.beamHeight }}
             accessibilityIgnoresInvertColors

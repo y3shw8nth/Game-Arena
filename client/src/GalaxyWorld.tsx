@@ -8,6 +8,8 @@ import bossModel from "../assets/models/galaxy-boss.glb";
 import droneModel from "../assets/models/galaxy-drone.glb";
 import playerModel from "../assets/models/galaxy-player.glb";
 import spaceArt from "../assets/galaxy/space.jpg";
+import { getGraphicsQuality, useGraphicsQuality } from "./graphicsQuality";
+import mediumSpaceArt from "../assets/galaxy/medium/space.jpg";
 import { useModel } from "./ArenaLights";
 import {
   boltTexture,
@@ -154,33 +156,41 @@ function starSprite() {
 
 // The finished space backdrop is built once and reused, so opening Galaxy Blitz again (or after
 // the home screen pre-warmed it) shows the full nebula on the first frame.
-let spaceTexture: THREE.Texture | null = null;
-let spaceTexturePromise: Promise<THREE.Texture> | null = null;
+const spaceTextures = new Map<unknown, THREE.Texture>();
+const spaceTexturePromises = new Map<unknown, Promise<THREE.Texture>>();
+const spaceSource = () => (getGraphicsQuality() === "medium" ? mediumSpaceArt : spaceArt);
 
 export function loadSpaceBackground(): Promise<THREE.Texture> {
-  if (!spaceTexturePromise) {
-    spaceTexturePromise = (async () => {
-      const asset = Asset.fromModule(spaceArt);
+  const source = spaceSource();
+  let pending = spaceTexturePromises.get(source);
+  if (!pending) {
+    pending = (async () => {
+      const asset = Asset.fromModule(source);
       await asset.downloadAsync();
       const loaded = await new THREE.TextureLoader().loadAsync(asset.localUri ?? asset.uri);
       loaded.colorSpace = THREE.SRGBColorSpace;
-      spaceTexture = loaded;
+      spaceTextures.set(source, loaded);
       return loaded;
     })();
-    spaceTexturePromise.catch(() => {
-      spaceTexturePromise = null;
+    spaceTexturePromises.set(source, pending);
+    pending.catch(() => {
+      spaceTexturePromises.delete(source);
     });
   }
-  return spaceTexturePromise;
+  return pending;
 }
 
 function useSpaceBackground() {
   const scene = useThree((state) => state.scene);
   const size = useThree((state) => state.size);
-  const [texture, setTexture] = useState<THREE.Texture | null>(spaceTexture);
+  const { low, quality } = useGraphicsQuality();
+  const [loaded, setTexture] = useState<THREE.Texture | null>(spaceTextures.get(spaceSource()) ?? null);
+  const texture = low ? null : loaded;
   useEffect(() => {
-    if (spaceTexture) {
-      setTexture(spaceTexture);
+    if (low) return;
+    const ready = spaceTextures.get(spaceSource());
+    if (ready) {
+      setTexture(ready);
       return;
     }
     let cancelled = false;
@@ -190,7 +200,7 @@ function useSpaceBackground() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [low, quality]);
   useEffect(() => {
     if (!texture) {
       scene.background = new THREE.Color("#05060f");
@@ -215,7 +225,9 @@ function useCinematicRender() {
   const size = useThree((state) => state.size);
   const dpr = useThree((state) => state.viewport.dpr);
   const composer = useRef<Composer | null>(null);
+  const { high } = useGraphicsQuality();
   useEffect(() => {
+    if (!high) return;
     gl.shadowMap.enabled = true;
     gl.shadowMap.type = THREE.PCFShadowMap;
     composer.current = createComposer(gl, scene, camera);
@@ -225,10 +237,10 @@ function useCinematicRender() {
       gl.shadowMap.enabled = false;
       scene.backgroundIntensity = 1;
     };
-  }, [gl, scene, camera]);
+  }, [gl, scene, camera, high]);
   useEffect(() => {
     composer.current?.setSize(size.width, size.height, Math.min(dpr, 1.75));
-  }, [size, dpr, gl, scene, camera]);
+  }, [size, dpr, gl, scene, camera, high]);
   // A priority above zero hands rendering to us, after the scene has been updated.
   useFrame(() => {
     if (composer.current) composer.current.render();
@@ -547,7 +559,9 @@ export function GalaxyWorld({
 
   useFrame((_, delta) => {
     const dt = Math.min(delta, 1 / 20);
-    if (!paused) {
+    // Never advance the simulation against an invisible mothership.
+    const waitingForBoss = !bossSource && (game.boss !== null || game.queue[0] === "boss");
+    if (!paused && !waitingForBoss) {
       clock.current += dt;
       stepGame(game, dt, input);
       if (game.events.length) {
@@ -557,7 +571,7 @@ export function GalaxyWorld({
       }
     }
     const t = clock.current;
-    const step = paused ? 0 : dt;
+    const step = paused || waitingForBoss ? 0 : dt;
 
     shake.current = Math.max(0, shake.current - step * 1.1);
     camera.position.set(EYE.x + Math.sin(t * 61) * shake.current * 0.5, EYE.y + Math.cos(t * 47) * shake.current * 0.35, EYE.z);
@@ -879,19 +893,19 @@ export function GalaxyWorld({
         <pointLight key={index} ref={(node) => { lightRefs.current[index] = node; }} intensity={0} distance={9} decay={1.7} />
       ))}
 
-      <points ref={starRef} frustumCulled={false}>
+      <points ref={starRef} userData={{ lowKeep: true }} frustumCulled={false}>
         <bufferGeometry>
           <bufferAttribute attach="attributes-position" args={[stars, 3]} />
         </bufferGeometry>
         <pointsMaterial map={starMap ?? undefined} color="#cfe0ff" size={0.16} sizeAttenuation transparent opacity={0.9} depthWrite={false} />
       </points>
-      <points ref={farStarRef} frustumCulled={false}>
+      <points ref={farStarRef} userData={{ lowKeep: true }} frustumCulled={false}>
         <bufferGeometry>
           <bufferAttribute attach="attributes-position" args={[farStars, 3]} />
         </bufferGeometry>
         <pointsMaterial map={starMap ?? undefined} color="#9fb4e8" size={0.07} sizeAttenuation transparent opacity={0.6} depthWrite={false} />
       </points>
-      <points ref={nearStarRef} frustumCulled={false}>
+      <points ref={nearStarRef} userData={{ lowKeep: true }} frustumCulled={false}>
         <bufferGeometry>
           <bufferAttribute attach="attributes-position" args={[nearStars, 3]} />
         </bufferGeometry>

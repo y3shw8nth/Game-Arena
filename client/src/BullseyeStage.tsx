@@ -1,16 +1,18 @@
 import { Canvas } from "@react-three/fiber/native";
 import { StyleSheet, View } from "react-native";
 import * as THREE from "three";
+import { gameStageFrame } from "./GameFrame";
 import { BullseyeWorld, type BoardDart } from "./BullseyeWorld";
 
 export function BullseyeStage(props: {
   aim: BoardDart;
   stuck: BoardDart[];
   flight: BoardDart | null;
-  flightStart: number;
+  flightTime: { current: number };
   done: boolean;
   onAim: (x: number, y: number) => void;
   onThrow: () => void;
+  zoom?: boolean;
 }) {
   return (
     <View nativeID="bullseye-stage" style={styles.stage} accessibilityLabel="3D first-person dartboard">
@@ -28,14 +30,11 @@ export function BullseyeStage(props: {
 
 const styles = StyleSheet.create({
   stage: {
+    ...gameStageFrame,
     width: "100%",
     aspectRatio: 600 / 560,
     maxHeight: 560,
     backgroundColor: "#0b0f1a",
-    borderRadius: 16,
-    borderWidth: 3,
-    borderColor: "#d9a441",
-    overflow: "hidden",
   },
   canvas: { ...StyleSheet.absoluteFill },
 });

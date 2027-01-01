@@ -1,5 +1,6 @@
+import { artPreloadScript } from "./art-preload.mjs";
 import { installStartup } from "./startup.mjs";
-import { buildInfo } from "./build-info.mjs";
+import { buildInfo, withCommitCount } from "./build-info.mjs";
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -14,7 +15,7 @@ if (!existsSync(resolve(client, "package.json"))) {
 }
 
 rmSync(output, { recursive: true, force: true });
-const build = buildInfo(root);
+const build = await withCommitCount(buildInfo(root), root, process.env, { source: process.env.ARENA_BUILD_SOURCE });
 const metadata = JSON.stringify(build);
 const result = spawnSync(
   "npx",
@@ -37,28 +38,32 @@ writeFileSync(resolve(output, "build-info.json"), metadata);
 const ARENA_BACKGROUND =
   "radial-gradient(ellipse 900px 520px at 50% -8%, #2b3a6b 0%, #141b33 45%, #080b16 100%) #080b16";
 
-function exportedAsset(prefix: string, extension: string): string | null {
-  const dir = resolve(output, "assets", "assets", "winter");
+function exportedAsset(prefix: string, extension: string, folder = ""): string | null {
+  const dir = resolve(output, "assets", "assets", "winter", folder);
   if (!existsSync(dir)) {
     return null;
   }
   const match = readdirSync(dir).find((name) => name.startsWith(prefix + ".") && name.endsWith(extension));
-  return match ? `/assets/assets/winter/${match}` : null;
+  return match ? `/assets/assets/winter/${folder ? folder + "/" : ""}${match}` : null;
 }
 
 function addInstantBackdrop(html: string): string {
   if (html.includes('id="arena-instant-backdrop"')) {
     return html;
   }
-  const preloads = [
+  const art = [
     exportedAsset("night-backdrop", ".webp"),
     exportedAsset("title", ".webp"),
-  ]
-    .filter((href): href is string => Boolean(href))
-    .map((href) => `<link rel="preload" href="${href}" as="image" />`)
-    .join("\n    ");
+  ].filter((href): href is string => Boolean(href));
+  const mediumArt = [
+    exportedAsset("night-backdrop", ".webp", "medium"),
+    exportedAsset("title", ".webp", "medium"),
+  ].filter((href): href is string => Boolean(href));
+  const preloads = artPreloadScript(art, mediumArt);
   const head = [
     `<meta name="arena-build" content="${build.id ? encodeURIComponent(build.id) : ""}" />`,
+    // Match apiRequest's credentials so the lobby consumes this single fetch.
+    `<link rel="preload" as="fetch" href="/api/games/status" crossorigin="use-credentials" />`,
     `<meta name="theme-color" content="#080b16" />`,
     `<meta name="color-scheme" content="dark" />`,
     `<style id="arena-instant-backdrop">

@@ -1,3 +1,4 @@
+import { neighborPins, neighborLanes } from "./neighborPins";
 import { blend, viewFor, type Angle, type View } from "./camera";
 import { Marquee } from "./Marquee";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
@@ -7,6 +8,8 @@ import { useFrame } from "@react-three/fiber";
 import * as T from "three";
 import { deck, distance, hz, path, type Roll, type Shot } from "./game";
 import { useModel } from "../ArenaLights";
+import { useGraphicsQuality } from "../graphicsQuality";
+import { LiteRoom } from "./LiteRoom";
 
 const pinModel = require("../../assets/models/strike-zone-pin.glb") as number;
 const ballModel = require("../../assets/models/strike-zone-ball.glb") as number;
@@ -78,8 +81,13 @@ function KeyLight({follow}:{follow:{current:T.Group|null}}) {
 }
 
 const Room = memo(function Room({alley,pin}:{alley:T.Group|null;pin:T.Group|null}){
-  const lanes=[-2,-1,1,2];
+  const batches=useMemo(()=>pin && alley && Platform.OS==="web" ? neighborPins(pin) : null,[pin,alley]);
+  useEffect(()=>()=>batches?.dispose(),[batches]);
+  const {low}=useGraphicsQuality();
   const [deckTarget]=useState(()=>{const o=new T.Object3D();o.position.set(0,0,1);o.updateMatrixWorld();return o;});
+  // Data Saver: a plain procedural alley instead of the sculpted model, lights and neighbour pins.
+  if(low) return <LiteRoom/>;
+  if(!alley) return <LiteRoom/>;
   return <>
     <LaneEnvironment/>
     <color attach="background" args={["#08071a"]}/>
@@ -96,7 +104,7 @@ const Room = memo(function Room({alley,pin}:{alley:T.Group|null;pin:T.Group|null
     <pointLight position={[-15.4,3.4,30]} color="#3f9bff" intensity={70} distance={34}/>
     <pointLight position={[15.4,3.4,30]} color="#a44dff" intensity={80} distance={34}/>
     {alley && <primitive object={alley}/>}
-    {lanes.map(n=><group key={n} position-x={n*6.25}>
+    {batches ? <primitive object={batches.group}/> : neighborLanes.map(n=><group key={n} position-x={n*6.25}>
       {deck.map((p,i)=><group key={i} position={[p.x,0,p.z]}><Pin model={pin}/></group>)}
     </group>)}
   </>;
@@ -104,15 +112,17 @@ const Room = memo(function Room({alley,pin}:{alley:T.Group|null;pin:T.Group|null
 
 export type SceneProps = {
   shot:Shot; rack:number[]; roll:Roll|null; replay:boolean; angle:Angle;
-  color:string; onFinish:()=>void; onHit:()=>void;
+  color:string; paused?:boolean; onFinish:()=>void; onHit:()=>void;
 };
 
-export function Lane({shot,rack,roll,replay,angle,color,onFinish,onHit}:SceneProps){
+export function Lane({shot,rack,roll,replay,angle,color,paused,onFinish,onHit}:SceneProps){
   const transition=useRef<{angle:Angle; from:View; current:View; elapsed:number}|null>(null);
+  const {high}=useGraphicsQuality();
   const ball=useRef<T.Group>(null);
   const shade=useRef<T.Group>(null);
   const pins=useRef<(T.Group|null)[]>([]);
   const clock=useRef({roll,time:0,hit:false,done:false});
+  const sceneTime=useRef(0);
   const guide=useMemo(()=>Array.from({length:36},(_,i)=>(i+1)/36),[]);
   const pin=useModel(pinModel);
   const ballModelGroup=useModel(ballModel);
@@ -166,13 +176,19 @@ export function Lane({shot,rack,roll,replay,angle,color,onFinish,onHit}:ScenePro
     });
   },[sculptedBall,color]);
   useFrame(({camera,size},dt)=>{
-    if(!ball.current || !shade.current) return;
+    if(paused || !ball.current || !shade.current) return;
+    const frameTime=Math.min(.1,Math.max(0,dt));
+    sceneTime.current+=frameTime;
     if(clock.current.roll!==roll) clock.current={roll,time:0,hit:false,done:false};
     const state=clock.current;
     let x=shot.start,z=distance,y=.435,travel=0;
     if(roll){
+      // A replay can start after a fresh rack. Only the recorded pins below should be visible.
+      if(replay && state.time===0){
+        for(const obj of pins.current) if(obj) obj.visible=false;
+      }
       const slow=smooth((state.time-roll.impact+.28)/.25)*(1-smooth((state.time-roll.impact-.34)/.4));
-      state.time+=Math.min(dt,.055)*(1-slow*(replay?.76:.48));
+      state.time+=Math.min(frameTime,.055)*(1-slow*(replay?.76:.48));
       const at=Math.min(state.time*hz,roll.samples.length-1);
       const i=Math.floor(at), a=roll.samples[i], b=roll.samples[Math.min(i+1,roll.samples.length-1)];
       x=mix(a.x,b.x,at-i); z=mix(a.z,b.z,at-i);
@@ -216,7 +232,7 @@ export function Lane({shot,rack,roll,replay,angle,color,onFinish,onHit}:ScenePro
       transition.current={angle,from:prior,current:prior,elapsed:0};
     }
     const move=transition.current;
-    move.elapsed+=dt;
+    move.elapsed+=frameTime;
     const view=move.current=move.elapsed<.32
       ? blend(move.from,desired,smooth(move.elapsed/.32)) : desired;
     const lens=camera as T.PerspectiveCamera;
@@ -231,8 +247,8 @@ export function Lane({shot,rack,roll,replay,angle,color,onFinish,onHit}:ScenePro
     <Room alley={alley} pin={pin}/>
     <KeyLight follow={ball}/>
     <Impact roll={roll} time={()=>clock.current.time}/>
-    {Platform.OS==="web" && <Studio/>}
-    <Marquee roll={roll} replay={replay} time={()=>clock.current.time}/>
+    {Platform.OS==="web" && high && <Studio moving={!!roll}/>}
+    <Marquee roll={roll} replay={replay} time={()=>clock.current.time} sceneTime={()=>sceneTime.current}/>
     {deck.map((p,i)=><group key={i} ref={obj=>{pins.current[i]=obj;}} position={[p.x,0,p.z]}>
       <group><Pin model={pin}/></group><Shadow radius={.27} texture={blob}/>
     </group>)}

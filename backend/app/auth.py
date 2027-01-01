@@ -9,9 +9,11 @@ import jwt
 from contextvars import ContextVar
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from jwt import PyJWKClient
 from pydantic import BaseModel, Field
 
+from app import gamer_id as gamer_ids
 from app.api_security import limit_login
 from app.db import get_connection
 from app.schemas import clean_player_name
@@ -55,6 +57,14 @@ class PlayerProfile(BaseModel):
     games_played: int
     best_score: int
     average_score: float
+    # Shows the Developer tools. Every /api/dev route checks this again on the server.
+    is_dev: bool = False
+    can_reload_ac: bool = False
+    # The chosen public name (also in display_name). None until the player picks one.
+    gamer_id: str | None = None
+    needs_gamer_id: bool = False
+    gamer_id_changes_remaining: int = gamer_ids.MAX_CHANGES
+    gamer_id_next_change_at: str | None = None
 
 
 class LoginResponse(BaseModel):
@@ -62,6 +72,8 @@ class LoginResponse(BaseModel):
     player: PlayerProfile
     # True when this sign-in created the account (first time joining).
     new_account: bool = False
+    # Guest AC moved into the account by this sign-in. Only ever non-zero for a brand-new account.
+    guest_ac_transferred: int = 0
 
 
 class NameUpdate(BaseModel):
@@ -106,13 +118,60 @@ def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+EMAIL_MAX_LENGTH = 254
+
+
+def _normalize_email(value: Any) -> str | None:
+    """Trim and lowercase an OAuth email, or None when it is missing or not email-shaped."""
+    if not isinstance(value, str):
+        return None
+    email = value.strip().lower()
+    if not email or len(email) > EMAIL_MAX_LENGTH or any(char.isspace() for char in email):
+        return None
+    local, separator, domain = email.partition("@")
+    if not separator or not local or not domain or "@" in domain:
+        return None
+    return email
+
+
+def _claim_is_true(value: Any) -> bool:
+    """OIDC email_verified arrives as a bool or as the string "true" (Google tokeninfo)."""
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("true", "1")
+
+
 def _safe_display_name(value: str | None) -> str:
     cleaned = "".join(char for char in (value or "") if char.isalnum() or char in " _-")
     cleaned = " ".join(cleaned.split())[:24]
     return cleaned or "Player"
 
 
-def verify_google(id_token: str) -> dict[str, str]:
+NEUTRAL_NICKNAME_PREFIX = "Player-"
+_NEUTRAL_NICKNAME_ATTEMPTS = 8
+
+
+def _neutral_display_name() -> str:
+    """A friendly public nickname that does not copy the provider profile name."""
+    # 4 hex characters: Player-A1B2. Letters, numbers and '-' are valid display names.
+    return f"{NEUTRAL_NICKNAME_PREFIX}{secrets.token_hex(2).upper()}"
+
+
+def _unused_neutral_display_name(connection: Any) -> str:
+    """Pick a neutral nickname, retrying a few times if that exact name is already used."""
+    candidate = _neutral_display_name()
+    for _ in range(_NEUTRAL_NICKNAME_ATTEMPTS):
+        taken = connection.execute(
+            "SELECT 1 FROM users WHERE display_name = %s OR LOWER(gamer_id) = LOWER(%s) LIMIT 1",
+            (candidate, candidate),
+        ).fetchone()
+        if not taken:
+            return candidate
+        candidate = _neutral_display_name()
+    return candidate
+
+
+def verify_google(id_token: str) -> dict[str, Any]:
     client_id = google_client_id()
     if not client_id:
         raise HTTPException(status_code=503, detail="Google sign-in is not set up yet.")
@@ -128,13 +187,16 @@ def verify_google(id_token: str) -> dict[str, str]:
         raise HTTPException(status_code=401, detail="Google sign-in could not be verified.") from error
     if payload.get("aud") != client_id or not payload.get("sub"):
         raise HTTPException(status_code=401, detail="Google sign-in could not be verified.")
+    email = _normalize_email(payload.get("email"))
     return {
         "provider_user_id": str(payload["sub"]),
         "display_name": _safe_display_name(str(payload.get("name") or payload.get("given_name") or "")),
+        "email": email,
+        "email_verified": email is not None and _claim_is_true(payload.get("email_verified", "")),
     }
 
 
-def verify_facebook(access_token: str) -> dict[str, str]:
+def verify_facebook(access_token: str) -> dict[str, Any]:
     app_id = facebook_app_id()
     secret = facebook_app_secret()
     if not app_id or not secret:
@@ -149,7 +211,7 @@ def verify_facebook(access_token: str) -> dict[str, str]:
         debug_data = debug.json().get("data") or {}
         profile = httpx.get(
             "https://graph.facebook.com/me",
-            params={"fields": "id,name", "access_token": access_token},
+            params={"fields": "id,name,email", "access_token": access_token},
             timeout=10,
         )
         profile.raise_for_status()
@@ -161,10 +223,14 @@ def verify_facebook(access_token: str) -> dict[str, str]:
     return {
         "provider_user_id": str(payload["id"]),
         "display_name": _safe_display_name(str(payload.get("name") or "")),
+        # Facebook lets the person decline the email permission, so this can be missing.
+        "email": _normalize_email(payload.get("email")),
+        # The Graph API has no email_verified claim, so a Facebook email is never marked verified.
+        "email_verified": False,
     }
 
 
-def verify_apple(id_token: str) -> dict[str, str]:
+def verify_apple(id_token: str) -> dict[str, Any]:
     client_id = apple_client_id()
     if not client_id:
         raise HTTPException(status_code=503, detail="Apple sign-in is not set up yet.")
@@ -181,10 +247,84 @@ def verify_apple(id_token: str) -> dict[str, str]:
         raise HTTPException(status_code=401, detail="Apple sign-in could not be verified.") from error
     if not payload.get("sub"):
         raise HTTPException(status_code=401, detail="Apple sign-in could not be verified.")
+    email = _normalize_email(payload.get("email"))
     return {
         "provider_user_id": str(payload["sub"]),
         "display_name": _safe_display_name(str(payload.get("email") or "").split("@")[0]),
+        "email": email,
+        "email_verified": email is not None and _claim_is_true(payload.get("email_verified", "")),
     }
+
+
+def developer_emails() -> frozenset[str]:
+    """Emails allowed into Developer mode, from the comma-separated DEV_MODE_EMAILS."""
+    entries = (entry.strip().lower() for entry in _env("DEV_MODE_EMAILS").split(","))
+    return frozenset(entry for entry in entries if entry)
+
+
+def is_dev_user(connection: Any, user_id: int, provider: str) -> bool:
+    """True only for a Google session whose verified Google email is on the developer list."""
+    allowed = developer_emails()
+    if not allowed or provider != "google":
+        return False
+    rows = connection.execute(
+        """
+        SELECT email
+        FROM user_identities
+        WHERE user_id = %s AND provider = 'google' AND email_verified IS TRUE
+        """,
+        (user_id,),
+    ).fetchall()
+    return any((row["email"] or "").strip().lower() in allowed for row in rows)
+
+
+def ac_reload_emails() -> frozenset[str]:
+    """Developer emails allowed to grant AC, from the comma-separated DEV_AC_RELOAD_EMAILS."""
+    entries = (entry.strip().lower() for entry in _env("DEV_AC_RELOAD_EMAILS").split(","))
+    return frozenset(entry for entry in entries if entry)
+
+
+def ac_reload_email(connection: Any, user_id: int, provider: str) -> str | None:
+    """The verified Google email on both developer lists, or None when this session may not grant AC."""
+    allowed = developer_emails() & ac_reload_emails()
+    if not allowed or provider != "google":
+        return None
+    rows = connection.execute(
+        """
+        SELECT email
+        FROM user_identities
+        WHERE user_id = %s AND provider = 'google' AND email_verified IS TRUE
+        """,
+        (user_id,),
+    ).fetchall()
+    emails = ((row["email"] or "").strip().lower() for row in rows)
+    return next((email for email in emails if email in allowed), None)
+
+
+def can_reload_ac(connection: Any, user_id: int, provider: str) -> bool:
+    return ac_reload_email(connection, user_id, provider) is not None
+
+
+def require_ac_reload_developer(authorization: str | None) -> dict[str, Any]:
+    """The signed-in developer who may grant AC, with their email: 401 without a session, 403 otherwise."""
+    user = require_developer(authorization)
+    with get_connection() as connection:
+        email = ac_reload_email(connection, int(user["id"]), str(user["provider"]))
+    if email is None:
+        raise HTTPException(status_code=403, detail="AC reload access required.")
+    return {**user, "email": email}
+
+
+def require_developer(authorization: str | None) -> dict[str, Any]:
+    """The signed-in developer: 401 without a session, 403 for anyone else."""
+    user = user_from_authorization(authorization)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Sign in to use Developer mode.")
+    with get_connection() as connection:
+        allowed = is_dev_user(connection, int(user["id"]), str(user["provider"]))
+    if not allowed:
+        raise HTTPException(status_code=403, detail="Developer access required.")
+    return user
 
 
 def _profile_for_user(connection: Any, user_id: int, provider: str) -> PlayerProfile:
@@ -203,6 +343,10 @@ def _profile_for_user(connection: Any, user_id: int, provider: str) -> PlayerPro
         """,
         (user_id,),
     ).fetchone()
+    chosen = connection.execute(
+        "SELECT gamer_id, gamer_id_set_at FROM users WHERE id = %s", (user_id,)
+    ).fetchone()
+    quota = gamer_ids.change_quota(connection, user_id)
     return PlayerProfile(
         progress_scope=progress_scope(user_id),
         display_name=user["display_name"],
@@ -210,6 +354,12 @@ def _profile_for_user(connection: Any, user_id: int, provider: str) -> PlayerPro
         games_played=int(stats["games_played"]),
         best_score=int(stats["best_score"]),
         average_score=round(float(stats["average_score"]), 1),
+        is_dev=is_dev_user(connection, user_id, provider),
+        can_reload_ac=can_reload_ac(connection, user_id, provider),
+        gamer_id=chosen["gamer_id"],
+        needs_gamer_id=chosen["gamer_id_set_at"] is None,
+        gamer_id_changes_remaining=quota["changes_remaining"],
+        gamer_id_next_change_at=quota["next_available_at"],
     )
 
 
@@ -256,7 +406,8 @@ def user_from_authorization(authorization: str | None) -> dict[str, Any] | None:
     with get_connection() as connection:
         row = connection.execute(
             """
-            SELECT users.id, users.display_name, sessions.provider
+            SELECT users.id, users.display_name, sessions.provider,
+                   sessions.created_at AS session_created_at
             FROM sessions
             JOIN users ON users.id = sessions.user_id
             WHERE sessions.token_hash = %s
@@ -274,7 +425,21 @@ def require_user(authorization: str | None) -> dict[str, Any]:
     return user
 
 
-def _upsert_identity(provider: Provider, identity: dict[str, str]) -> tuple[int, str, bool]:
+def _guest_id_for_transfer(value: str | None) -> str | None:
+    """The guest ID sent with sign-in, or None when missing or malformed (sign-in still succeeds)."""
+    from app.wallet import clean_guest_id  # imported lazily: wallet imports this module
+
+    try:
+        return clean_guest_id(value)
+    except HTTPException:
+        return None
+
+
+def _upsert_identity(
+    provider: Provider,
+    identity: dict[str, Any],
+    guest_id: str | None = None,
+) -> tuple[int, str, bool, int]:
     with get_connection() as connection:
         existing = connection.execute(
             """
@@ -286,25 +451,56 @@ def _upsert_identity(provider: Provider, identity: dict[str, str]) -> tuple[int,
             """,
             (provider, identity["provider_user_id"]),
         ).fetchone()
+        email = identity.get("email")
+        email_verified = bool(email) and bool(identity.get("email_verified"))
+        # The provider profile name is private: it is only returned in the account export.
+        oauth_name = str(identity.get("display_name") or "").strip()[:100]
+        if oauth_name == "Player":  # The placeholder for a provider that sent no name.
+            oauth_name = ""
         if existing:
-            return int(existing["id"]), str(existing["display_name"]), False
+            if oauth_name:
+                connection.execute("UPDATE users SET oauth_name = %s WHERE id = %s", (oauth_name, existing["id"]))
+                connection.commit()
+            # Backfill or refresh the stored OAuth email. A later sign-in that omits the email
+            # (for example Facebook permission declined) keeps the previously stored one.
+            if email:
+                connection.execute(
+                    """
+                    UPDATE user_identities
+                    SET email = %s, email_verified = %s
+                    WHERE provider = %s AND provider_user_id = %s
+                    """,
+                    (email, email_verified, provider, identity["provider_user_id"]),
+                )
+                connection.commit()
+            # Returning player: the existing account keeps its own saved AC. Guest AC never
+            # transfers into an account that already existed before this sign-in.
+            return int(existing["id"]), str(existing["display_name"]), False, 0
+        # Brand-new accounts get a neutral nickname so the provider's real name
+        # is not published on leaderboards by default. The player can rename
+        # themselves later in Settings. Returning sign-ins never reach this path.
         created = connection.execute(
             """
-            INSERT INTO users (display_name)
-            VALUES (%s)
+            INSERT INTO users (display_name, oauth_name)
+            VALUES (%s, %s)
             RETURNING id, display_name
             """,
-            (identity["display_name"],),
+            (_unused_neutral_display_name(connection), oauth_name or None),
         ).fetchone()
         connection.execute(
             """
-            INSERT INTO user_identities (user_id, provider, provider_user_id)
-            VALUES (%s, %s, %s)
+            INSERT INTO user_identities (user_id, provider, provider_user_id, email, email_verified)
+            VALUES (%s, %s, %s, %s, %s)
             """,
-            (created["id"], provider, identity["provider_user_id"]),
+            (created["id"], provider, identity["provider_user_id"], email, email_verified),
         )
+        # First-time sign-up: the guest AC earned on this device moves into the new account,
+        # in the same transaction that creates it.
+        from app.wallet import transfer_guest_ac_to_new_account  # imported lazily: wallet imports this module
+
+        transferred = transfer_guest_ac_to_new_account(connection, int(created["id"]), guest_id)
         connection.commit()
-        return int(created["id"]), str(created["display_name"]), True
+        return int(created["id"]), str(created["display_name"]), True, transferred
 
 
 def _create_session(user_id: int, provider: Provider) -> str:
@@ -333,6 +529,7 @@ def login(
     request: Request,
     response: Response,
     x_cookie_remember: str | None = Header(default=None),
+    x_guest_id: str | None = Header(default=None, alias="X-Guest-Id"),
 ) -> LoginResponse:
     limit_login(request)
     if payload.provider == "google":
@@ -348,14 +545,26 @@ def login(
             raise HTTPException(status_code=422, detail="Apple sign-in needs an ID token.")
         identity = verify_apple(payload.id_token)
 
-    user_id, _display_name, new_account = _upsert_identity(payload.provider, identity)
+    user_id, _display_name, new_account, guest_ac_transferred = _upsert_identity(
+        payload.provider, identity, _guest_id_for_transfer(x_guest_id)
+    )
     token = _create_session(user_id, payload.provider)
     with get_connection() as connection:
         profile = _profile_for_user(connection, user_id, payload.provider)
     if request.headers.get("origin") or request.headers.get("sec-fetch-mode"):
         set_session_cookie(response, request, token, remember=wants_remembered_cookie(x_cookie_remember))
-        return LoginResponse(token="cookie-session", player=profile, new_account=new_account)
-    return LoginResponse(token=token, player=profile, new_account=new_account)
+        return LoginResponse(
+            token="cookie-session",
+            player=profile,
+            new_account=new_account,
+            guest_ac_transferred=guest_ac_transferred,
+        )
+    return LoginResponse(
+        token=token,
+        player=profile,
+        new_account=new_account,
+        guest_ac_transferred=guest_ac_transferred,
+    )
 
 
 @router.get("/api/me", response_model=PlayerProfile)
@@ -365,19 +574,55 @@ def me(authorization: str | None = Header(default=None)) -> PlayerProfile:
         return _profile_for_user(connection, int(user["id"]), str(user["provider"]))
 
 
-@router.post("/api/me/name", response_model=PlayerProfile)
-def update_name(payload: NameUpdate, authorization: str | None = Header(default=None)) -> PlayerProfile:
-    user = require_user(authorization)
-    try:
-        display_name = clean_player_name(payload.display_name)
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
+def choose_gamer_id(user_id: int, value: str) -> JSONResponse | None:
+    """Apply a Gamer ID choice. Returns the 429 reply once the monthly edits are used up."""
+    value = value.strip()
+    reason = gamer_ids.problem(value)
+    if reason:
+        raise HTTPException(status_code=422, detail=reason)
     with get_connection() as connection:
-        connection.execute(
-            "UPDATE users SET display_name = %s WHERE id = %s",
-            (display_name, user["id"]),
-        )
-        connection.commit()
+        try:
+            gamer_ids.set_gamer_id(connection, user_id, value)
+        except gamer_ids.GamerIdTaken as error:
+            raise HTTPException(status_code=409, detail=gamer_ids.TAKEN_MESSAGE) from error
+        except gamer_ids.ChangeLimitReached as error:
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "detail": "You have used all 5 Gamer ID changes for the last 30 days.",
+                    **error.quota,
+                },
+                headers={"Cache-Control": "private, no-store"},
+            )
+    return None
+
+
+@router.post("/api/me/name", response_model=PlayerProfile)
+def update_name(payload: NameUpdate, authorization: str | None = Header(default=None)):
+    """Older clients rename here. After a Gamer ID is chosen, its rules and monthly limit apply."""
+    user = require_user(authorization)
+    with get_connection() as connection:
+        chosen = connection.execute(
+            "SELECT gamer_id_set_at FROM users WHERE id = %s", (user["id"],)
+        ).fetchone()
+    if chosen["gamer_id_set_at"] is not None:
+        refused = choose_gamer_id(int(user["id"]), payload.display_name)
+        if refused:
+            return refused
+    else:
+        try:
+            display_name = clean_player_name(payload.display_name)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        with get_connection() as connection:
+            # A nickname may repeat or hold spaces, but never copy another player's Gamer ID.
+            if connection.execute(
+                "SELECT 1 FROM users WHERE id <> %s AND LOWER(gamer_id) = LOWER(%s)", (user["id"], display_name)
+            ).fetchone():
+                raise HTTPException(status_code=409, detail=gamer_ids.TAKEN_MESSAGE)
+            connection.execute("UPDATE users SET display_name = %s WHERE id = %s", (display_name, user["id"]))
+            connection.commit()
+    with get_connection() as connection:
         return _profile_for_user(connection, int(user["id"]), str(user["provider"]))
 
 

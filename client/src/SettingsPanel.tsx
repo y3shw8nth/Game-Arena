@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { CloseIcon, PanelBackdrop, PanelHeader } from "./PanelHeader";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   Modal,
   Platform,
@@ -23,6 +24,9 @@ import {
   useGraphicsQuality,
   type GraphicsQualityPreference,
 } from "./graphicsQuality";
+import { AccountDataSection } from "./AccountDataSection";
+import type { AccountDataIdentity } from "./accountData";
+import { AccountInfoRow } from "./AccountInfoRow";
 
 export const PLAYER_NAME_MAX = 24;
 
@@ -131,15 +135,6 @@ function CheckIcon({ size = 16, color = "#9be7b0" }: IconProps) {
   );
 }
 
-function CloseIcon({ size = 18, color = CREAM }: IconProps) {
-  return (
-    <Svg width={size} height={size} viewBox="0 0 24 24">
-      <Line x1={6} y1={6} x2={18} y2={18} stroke={color} strokeWidth={2.2} strokeLinecap="round" />
-      <Line x1={18} y1={6} x2={6} y2={18} stroke={color} strokeWidth={2.2} strokeLinecap="round" />
-    </Svg>
-  );
-}
-
 /** Gold pill button used in the Arena dock and game top bars. */
 export function SettingsButton({ onPress, compact = false, variant = "arena", iconOnly = false }: { onPress: () => void; compact?: boolean; variant?: "arena" | "game"; iconOnly?: boolean }) {
   return (
@@ -233,8 +228,23 @@ function VolumeSlider({
       accessible
       accessibilityRole="adjustable"
       accessibilityLabel={label}
-      accessibilityValue={{ min: 0, max: 100, now: percent }}
+      accessibilityValue={{ min: 0, max: 100, now: percent, text: `${percent}%` }}
       accessibilityState={{ disabled }}
+      accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
+      onAccessibilityAction={(event) => {
+        if (disabled) return;
+        const action = event.nativeEvent.actionName;
+        if (action !== "increment" && action !== "decrement") return;
+        // VoiceOver / TalkBack swipe up or down steps the slider by 5%, staying within 0-100%.
+        const stepped = Math.round((value + (action === "increment" ? 0.05 : -0.05)) * 100) / 100;
+        onChange(Math.min(1, Math.max(0, stepped)));
+        onRelease?.();
+      }}
+      // react-native-web ignores the accessibilityValue object, so mirror it for web screen readers.
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={percent}
+      aria-valuetext={`${percent}%`}
       focusable={!disabled}
       onLayout={(event) => {
         widthRef.current = event.nativeEvent.layout.width;
@@ -317,18 +327,21 @@ function VolumeRow({
 const GRAPHICS_OPTIONS: { value: GraphicsQualityPreference; label: string }[] = [
   { value: "auto", label: "Auto" },
   { value: "high", label: "High" },
+  { value: "medium", label: "Medium" },
   { value: "low", label: "Low (Data Saver)" },
 ];
 
 function GraphicsQualityRow({ compact }: { compact: boolean }) {
   const graphics = useGraphicsQuality();
-  const effective = graphics.quality === "low" ? "Low" : "High";
+  const effective = graphics.quality === "low" ? "Low" : graphics.quality === "medium" ? "Medium" : "High";
   const hint =
     graphics.preference === "auto"
       ? `Currently ${effective}, picked from your connection and device`
       : graphics.quality === "low"
-        ? "Low is on for every game"
-        : "Full 3D models, shadows and effects";
+        ? "Flat lobby, simpler 3D, no lobby music"
+        : graphics.quality === "medium"
+          ? "Lighter art and 3D, shadows on, no bloom"
+          : "Full 3D models, shadows and effects";
   return (
     <View style={styles.row}>
       <View style={styles.rowHead}>
@@ -368,7 +381,7 @@ function GraphicsQualityRow({ compact }: { compact: boolean }) {
         })}
       </View>
       <Text style={styles.graphicsNote}>
-        Low skips optional 3D model downloads and heavy effects for slow connections or older devices.
+        Medium downloads smaller art and models. Low skips optional ones for slow connections or older devices.
       </Text>
     </View>
   );
@@ -385,22 +398,43 @@ function GraphicsIcon({ size = 18, color = GOLD_LIGHT }: IconProps) {
   );
 }
 
+// Keep private account UI and formatting off the initial lobby path.
+const AccountInfoDetails = lazy(() => import("./AccountInfoDetails").catch(() => ({
+  default: () => <Text style={styles.error} accessibilityRole="alert">Could not load account info. Reload to try again.</Text>,
+})));
+
 export type NameSaveResult = { ok: boolean; message: string };
 
 export function SettingsPanel({
   visible,
+  nameOnly = false,
+  gamePaused = false,
   onClose,
   currentName,
   signedIn,
   buildDetails,
   onSaveName,
+  onEditGamerId,
+  apiBase = "",
+  sessionToken = "",
+  accountOwnerKey = "",
+  onAccountDeleted,
 }: {
   visible: boolean;
+  nameOnly?: boolean;
+  gamePaused?: boolean;
   onClose: () => void;
   currentName: string;
   signedIn: boolean;
   buildDetails: React.ReactNode;
   onSaveName: (name: string) => Promise<NameSaveResult>;
+  /** Signed-in players change their public name in the Gamer ID editor. */
+  onEditGamerId?: () => void;
+  apiBase?: string;
+  sessionToken?: string;
+  /** Profile progress scope, stable across a cookie-session account switch. */
+  accountOwnerKey?: string;
+  onAccountDeleted?: (identity: AccountDataIdentity) => void;
 }) {
   const audio = useAudioSettings();
   const { width, height } = useWindowDimensions();
@@ -461,6 +495,7 @@ export function SettingsPanel({
       const result = await onSaveName(next);
       setDraft(next);
       setNameStatus(result);
+      if (nameOnly && result.ok) onClose();
     } finally {
       setSaving(false);
     }
@@ -468,12 +503,105 @@ export function SettingsPanel({
 
   const unchanged = cleanPlayerName(draft) === currentName && Boolean(currentName);
 
-  return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <Pressable style={styles.backdrop} onPress={onClose} accessibilityLabel="Close settings" nativeID="settings-backdrop">
+  const nameForm = (
+    <>
+      <View style={[styles.nameRow, compact && styles.nameRowCompact]}>
+        <View style={styles.nameInputWrap}>
+          <TextInput
+            nativeID="settings-name-input"
+            autoFocus={nameOnly}
+            selectTextOnFocus={nameOnly}
+            accessibilityLabel="Player name"
+            value={draft}
+            onChangeText={(value) => {
+              setDraft(value);
+              if (nameError) setNameError("");
+              if (nameStatus) setNameStatus(null);
+            }}
+            onSubmitEditing={() => void saveName()}
+            returnKeyType="done"
+            maxLength={PLAYER_NAME_MAX}
+            placeholder="Enter a name"
+            placeholderTextColor="#8d7564"
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={[styles.nameInput, Boolean(nameError) && styles.nameInputError]}
+          />
+          <Text style={styles.counter}>
+            {draft.length}/{PLAYER_NAME_MAX}
+          </Text>
+        </View>
         <Pressable
-          style={[styles.card, compact && styles.cardCompact, { maxHeight: Math.max(320, height - (compact ? 24 : 48)) }]}
+          accessibilityRole="button"
+          accessibilityLabel="Save name"
+          nativeID="settings-name-save"
+          disabled={saving || unchanged}
+          onPress={() => void saveName()}
+          style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
+            styles.saveButton,
+            compact && styles.saveButtonCompact,
+            (saving || unchanged) && styles.saveButtonDisabled,
+            hovered && !(saving || unchanged) && styles.saveButtonHover,
+            pressed && styles.triggerPressed,
+          ]}
+        >
+          <Text style={styles.saveLabel}>{saving ? "Saving…" : "Save"}</Text>
+        </Pressable>
+      </View>
+      {nameError ? (
+        <Text style={styles.error} nativeID="settings-name-status">
+          {nameError}
+        </Text>
+      ) : nameStatus ? (
+        <View style={styles.statusRow} nativeID="settings-name-status">
+          {nameStatus.ok ? <CheckIcon /> : null}
+          <Text style={nameStatus.ok ? styles.success : styles.error}>{nameStatus.message}</Text>
+        </View>
+      ) : (
+        <Text style={styles.nameNote}>Up to {PLAYER_NAME_MAX} characters: letters, numbers, spaces, _ and -.</Text>
+      )}
+    </>
+  );
+
+  if (nameOnly) {
+    return (
+      <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+        <View style={styles.backdrop}>
+          <PanelBackdrop onClose={onClose} />
+          <View style={[styles.card, { maxHeight: "100%", paddingTop: 12, paddingHorizontal: 12 }]} accessibilityViewIsModal>
+            <PanelHeader label="Close guest name editor" onClose={onClose}>
+              <Text accessibilityRole="header" style={styles.title}>Edit guest name</Text>
+            </PanelHeader>
+            <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled" automaticallyAdjustKeyboardInsets>
+              <Text style={styles.rowHint}>Use a nickname. It may appear on public leaderboards.</Text>
+              {nameForm}
+              <Pressable accessibilityRole="button" onPress={onClose} style={styles.cancelName}>
+                <Text style={styles.rowLabel}>Cancel</Text>
+              </Pressable>
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+    );
+  }
+
+  return (
+    <Modal visible={visible} transparent animationType="fade" accessibilityLabel="Settings" onRequestClose={onClose}>
+      <Pressable
+        style={styles.backdrop}
+        onPress={onClose}
+        // Pointer-only dismiss layer: not a tab stop and hidden from assistive tech, which use
+        // the labelled Close button or Escape instead (WCAG 4.1.2).
+        accessible={false}
+        // null omits tabindex entirely, so neither Tab nor the dialog's initial focus lands here.
+        tabIndex={null as unknown as undefined}
+        nativeID="settings-backdrop"
+      >
+        <Pressable
+          style={[styles.card, compact && styles.cardCompact, { maxHeight: Math.max(0, height - (compact ? 24 : 48)) }]}
           onPress={(event) => event.stopPropagation()}
+          // Only stops backdrop clicks; the card itself is not a control, so keep it out of the Tab order.
+          tabIndex={null as unknown as undefined}
           nativeID="settings-panel"
           accessibilityViewIsModal
         >
@@ -503,6 +631,7 @@ export function SettingsPanel({
           </View>
           <View style={styles.goldLine} />
           <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
+            {gamePaused ? <Text style={styles.gamePaused}>Ⅱ Game paused</Text> : null}
             <View style={styles.section}>
               <Text style={styles.sectionLabel}>BUILD INFORMATION</Text>
               {buildDetails}
@@ -569,73 +698,66 @@ export function SettingsPanel({
 
             <View style={styles.section}>
               <Text style={styles.sectionLabel}>PLAYER</Text>
-              <View style={styles.rowHead}>
-                <View style={styles.rowTitle}>
-                  <View style={styles.rowIcon}>
-                    <PersonIcon />
+              <View style={styles.accountInfoBlock} nativeID="settings-account-info">
+                <Text style={styles.accountInfoHeading} accessibilityRole="header">Account Info</Text>
+                <View style={styles.rowHead}>
+                  <View style={styles.rowTitle}>
+                    <View style={styles.rowIcon}>
+                      <PersonIcon />
+                    </View>
+                    <View style={{ flexShrink: 1 }}>
+                      <Text style={styles.rowLabel}>{signedIn ? "Gamer ID" : "Player name"}</Text>
+                      <Text style={styles.rowHint} nativeID="account-info-gamer-id">
+                        {currentName ? `Playing as ${currentName}` : "No name yet"}
+                        {signedIn ? " · saved to your account" : ""}
+                      </Text>
+                    </View>
                   </View>
-                  <View style={{ flexShrink: 1 }}>
-                    <Text style={styles.rowLabel}>Player name</Text>
-                    <Text style={styles.rowHint}>
-                      {currentName ? `Playing as ${currentName}` : "No name yet"}
-                      {signedIn ? " · saved to your account" : ""}
-                    </Text>
-                  </View>
                 </View>
+                {signedIn ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    nativeID="settings-gamer-id"
+                    onPress={onEditGamerId}
+                    style={({ pressed }) => [styles.saveButton, pressed && styles.triggerPressed]}
+                  >
+                    <Text style={styles.saveLabel}>Change Gamer ID</Text>
+                  </Pressable>
+                ) : nameForm}
+                <AccountInfoRow label="Account type" value={signedIn ? "Registered player" : "Guest player"} id="account-info-type" />
+                {visible && signedIn && sessionToken && accountOwnerKey ? (
+                  <Suspense fallback={<Text style={styles.rowHint}>Loading account info…</Text>}>
+                    <AccountInfoDetails
+                      key={accountOwnerKey}
+                      apiBase={apiBase}
+                      sessionToken={sessionToken}
+                      accountOwnerKey={accountOwnerKey}
+                      currentName={currentName}
+                    />
+                  </Suspense>
+                ) : null}
               </View>
-              <View style={[styles.nameRow, compact && styles.nameRowCompact]}>
-                <View style={styles.nameInputWrap}>
-                  <TextInput
-                    nativeID="settings-name-input"
-                    accessibilityLabel="Player name"
-                    value={draft}
-                    onChangeText={(value) => {
-                      setDraft(value);
-                      if (nameError) setNameError("");
-                      if (nameStatus) setNameStatus(null);
-                    }}
-                    onSubmitEditing={() => void saveName()}
-                    returnKeyType="done"
-                    maxLength={PLAYER_NAME_MAX}
-                    placeholder="Enter a name"
-                    placeholderTextColor="#8d7564"
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    style={[styles.nameInput, Boolean(nameError) && styles.nameInputError]}
-                  />
-                  <Text style={styles.counter}>
-                    {draft.length}/{PLAYER_NAME_MAX}
-                  </Text>
-                </View>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Save name"
-                  nativeID="settings-name-save"
-                  disabled={saving || unchanged}
-                  onPress={() => void saveName()}
-                  style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
-                    styles.saveButton,
-                    compact && styles.saveButtonCompact,
-                    (saving || unchanged) && styles.saveButtonDisabled,
-                    hovered && !(saving || unchanged) && styles.saveButtonHover,
-                    pressed && styles.triggerPressed,
-                  ]}
-                >
-                  <Text style={styles.saveLabel}>{saving ? "Saving…" : "Save"}</Text>
-                </Pressable>
-              </View>
-              {nameError ? (
-                <Text style={styles.error} nativeID="settings-name-status">
-                  {nameError}
-                </Text>
-              ) : nameStatus ? (
-                <View style={styles.statusRow} nativeID="settings-name-status">
-                  {nameStatus.ok ? <CheckIcon /> : null}
-                  <Text style={nameStatus.ok ? styles.success : styles.error}>{nameStatus.message}</Text>
-                </View>
-              ) : (
-                <Text style={styles.nameNote}>Up to {PLAYER_NAME_MAX} characters: letters, numbers, spaces, _ and -.</Text>
-              )}
+              {visible ? <AccountDataSection
+                key={JSON.stringify([apiBase, accountOwnerKey, signedIn])}
+                visible={visible}
+                signedIn={signedIn}
+                apiBase={apiBase}
+                sessionToken={sessionToken}
+                accountOwnerKey={accountOwnerKey}
+                onDeleted={(identity) => onAccountDeleted?.(identity)}
+              /> : null}
+            </View>
+            <View style={styles.section} nativeID="settings-age-guidance">
+              <Text style={styles.sectionLabel} accessibilityRole="header">AGE &amp; PARENTS</Text>
+              <Text style={styles.ageNote}>
+                Account sign-in is for players aged 13 or older, or younger players with a parent or guardian&apos;s permission. Younger players can play as a guest.
+              </Text>
+              <Text style={styles.ageNote}>
+                Guest play does not ask for personal information. Please use a nickname, not your real name: player names can appear on public leaderboards.
+              </Text>
+              <Text style={styles.ageNote}>
+                Parents and guardians: signed-in players can download or delete account data in Settings → Player. You can also open Send feedback and choose the Privacy category.
+              </Text>
             </View>
           </ScrollView>
         </Pressable>
@@ -645,6 +767,7 @@ export function SettingsPanel({
 }
 
 const styles = StyleSheet.create({
+  gamePaused: { alignSelf: "flex-start", color: "#bdf1db", backgroundColor: "#193c31", borderRadius: 12, paddingHorizontal: 8, paddingVertical: 3, fontSize: 12, fontWeight: "800" },
   trigger: {
     flexDirection: "row",
     alignItems: "center",
@@ -869,6 +992,7 @@ const styles = StyleSheet.create({
   segmentLabelCompact: { fontSize: 12 },
   segmentLabelSelected: { color: "#1b0f06", fontWeight: "900" },
   graphicsNote: { color: "#9d8773", fontSize: 12, marginTop: 2 },
+  cancelName: { alignItems: "center", justifyContent: "center", minHeight: 44 },
   nameRow: { flexDirection: "row", alignItems: "center", gap: 10, marginTop: 2 },
   nameRowCompact: { flexDirection: "row" },
   nameInputWrap: { flex: 1, position: "relative", justifyContent: "center" },
@@ -901,8 +1025,11 @@ const styles = StyleSheet.create({
   saveButtonHover: { backgroundColor: "#f28a3f" },
   saveButtonDisabled: { opacity: 0.5 },
   saveLabel: { color: "#1b0f06", fontWeight: "900", fontSize: 15 },
+  accountInfoBlock: { gap: 10 },
+  accountInfoHeading: { color: GOLD, fontSize: 13, fontWeight: "800", letterSpacing: 0.4 },
   statusRow: { flexDirection: "row", alignItems: "center", gap: 6 },
   success: { color: "#9be7b0", fontWeight: "700" },
   error: { color: "#f0a8a0" },
   nameNote: { color: "#9d8773", fontSize: 12 },
+  ageNote: { color: "#cbb8a4", fontSize: 12.5, lineHeight: 18 },
 });

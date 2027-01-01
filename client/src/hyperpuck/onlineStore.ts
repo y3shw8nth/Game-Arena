@@ -1,7 +1,7 @@
 // App-level Hyper Puck online session. Lives outside any screen component, so the queue
 // keeps running while the player browses Game Arena or plays any other game.
 import { useEffect, useState } from "react";
-import { Interpolator, OnlineLink, newPlayerId, type MatchState, type QueueStatus, type Seat } from "./online";
+import { Interpolator, OnlineLink, PuckPredictor, newPlayerId, type MatchState, type OnlinePauseAction, type OnlinePauseState, type QueueStatus, type Seat } from "./online";
 
 export type OnlinePhase = "idle" | "searching" | "found" | "playing" | "over";
 export type OnlineResult = { won: boolean; title: string; detail: string; you: number; them: number; opponent: string };
@@ -19,6 +19,7 @@ export type OnlineSession = {
   result: OnlineResult | null;
   matchId: string;
   seat: Seat;
+  pauseState: OnlinePauseState | null;
   /** Increments each time a new match is found, so screens can react once. */
   foundSeq: number;
 };
@@ -36,15 +37,18 @@ const initial = (): OnlineSession => ({
   result: null,
   matchId: "",
   seat: 1,
+  pauseState: null,
   foundSeq: 0,
 });
 
 let session: OnlineSession = initial();
 let link: OnlineLink | null = null;
+let pauseVersion = 0;
 const listeners = new Set<() => void>();
 const foundListeners = new Set<(opponent: string) => void>();
 
 export const interp = new Interpolator();
+export const puckPredictor = new PuckPredictor();
 export const seenEvents = { current: 0 };
 export const predicted: { current: { x: number; z: number } | null } = { current: null };
 
@@ -82,9 +86,10 @@ let lastApiBase = "";
 let lastName = "Guest";
 let requeuedAfterCancel = false;
 
+let activeRoom = "";
 function rememberActive(active: boolean) {
   try {
-    if (active) sessionStorage.setItem(ACTIVE_KEY, JSON.stringify({ name: lastName, apiBase: lastApiBase }));
+    if (active) sessionStorage.setItem(ACTIVE_KEY, JSON.stringify({ name: lastName, apiBase: lastApiBase, room: activeRoom }));
     else sessionStorage.removeItem(ACTIVE_KEY);
   } catch {
     /* storage unavailable */
@@ -103,6 +108,18 @@ export function onlinePlayerId(): string {
   }
 }
 
+function applyPause(pauseState: OnlinePauseState | null, version: number) {
+  if (version < pauseVersion) return;
+  pauseVersion = version;
+  const previous = session.pauseState;
+  if (Boolean(previous) !== Boolean(pauseState) || previous?.id !== pauseState?.id) {
+    puckPredictor.reset();
+    predicted.current = null;
+  }
+  if (previous?.id !== pauseState?.id || previous?.by !== pauseState?.by || previous?.ready[0] !== pauseState?.ready[0] ||
+    previous?.ready[1] !== pauseState?.ready[1]) update({ pauseState });
+}
+
 function finish(state: MatchState) {
   const seat = session.seat;
   const you = state.goals[seat - 1];
@@ -118,7 +135,7 @@ function finish(state: MatchState) {
     detail = won ? "Opponent disconnected — You win!" : state.winner ? "You lost connection — match over" : "Both players disconnected";
   }
   if (state.winner === null) title = "MATCH ENDED";
-  update({ result: { won, title, detail, you, them, opponent: state.opponent }, score: { you, them }, phase: "over" });
+  update({ result: { won, title, detail, you, them, opponent: state.opponent }, score: { you, them }, phase: "over", pauseState: null });
 }
 
 function onMessage(message: QueueStatus | MatchState | { type: "error"; detail: string }) {
@@ -141,20 +158,25 @@ function onMessage(message: QueueStatus | MatchState | { type: "error"; detail: 
   }
   if (session.matchId !== state.match_id) {
     interp.reset();
+    puckPredictor.reset();
     predicted.current = null;
     seenEvents.current = 0;
+    pauseVersion = 0;
     update({
       matchId: state.match_id,
       seat: state.seat,
       opponent: state.opponent,
       result: null,
+      pauseState: state.pause_state ?? null,
       score: { you: 0, them: 0 },
       phase: "found",
       foundSeq: session.foundSeq + 1,
     });
     foundListeners.forEach((fn) => fn(state.opponent));
   }
+  if ((state.pause_version ?? 0) < pauseVersion && state.phase !== "over") return;
   interp.push(state);
+  applyPause(state.pause_state ?? null, state.pause_version ?? 0);
   const gone = !state.opponent_connected && state.phase !== "over";
   if (gone !== session.opponentGone) update({ opponentGone: gone });
   const you = state.goals[session.seat - 1];
@@ -176,7 +198,8 @@ function onMessage(message: QueueStatus | MatchState | { type: "error"; detail: 
   }
 }
 
-export async function startQueue(apiBase: string, name: string): Promise<void> {
+export async function startQueue(apiBase: string, name: string, room = ""): Promise<void> {
+  activeRoom = room;
   lastApiBase = apiBase;
   lastName = name || "Guest";
   rememberActive(true);
@@ -184,7 +207,7 @@ export async function startQueue(apiBase: string, name: string): Promise<void> {
   link = null;
   session = { ...initial(), phase: "searching", since: Date.now() };
   emit();
-  const next = new OnlineLink(apiBase, onlinePlayerId(), name || "Guest", onMessage);
+  const next = new OnlineLink(apiBase, (room ? "arena-" + room + "_" : "") + onlinePlayerId(), name || "Guest", onMessage);
   next.onTransport = (transport) => update({ transport });
   link = next;
   await next.join();
@@ -207,6 +230,13 @@ export function leaveMatch(): void {
   emit();
 }
 
+export async function setOnlinePause(action: OnlinePauseAction): Promise<void> {
+  const active = link;
+  if (!active) throw new Error("This online match is no longer active");
+  const status = await active.setPause(action);
+  if (link === active && session.phase !== "over") applyPause(status.pause_state, status.pause_version);
+}
+
 export function sendOnlineInput(target: { x: number; z: number } | null, keys: { x: number; z: number }): void {
   link?.sendInput(target, keys);
 }
@@ -224,7 +254,7 @@ export function queueClock(since: number, now = Date.now()): string {
  */
 export function resumeOnlineIfActive(): void {
   if (session.phase !== "idle") return;
-  let saved: { name?: string; apiBase?: string } | null = null;
+  let saved: { name?: string; apiBase?: string; room?: string } | null = null;
   try {
     const raw = sessionStorage.getItem(ACTIVE_KEY);
     saved = raw ? JSON.parse(raw) : null;
@@ -232,5 +262,5 @@ export function resumeOnlineIfActive(): void {
     saved = null;
   }
   if (!saved) return;
-  void startQueue(saved.apiBase || "", saved.name || "Guest");
+  void startQueue(saved.apiBase || "", saved.name || "Guest", saved.room);
 }

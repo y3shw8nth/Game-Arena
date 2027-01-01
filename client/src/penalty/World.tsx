@@ -2,6 +2,7 @@ import { useFrame, useThree } from "@react-three/fiber";
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import { useModel } from "../ArenaLights";
+import { useGraphicsQuality } from "../graphicsQuality";
 import {
   BALL_RADIUS, diveReach, GOAL_HALF, GOAL_HEIGHT, keeperRig, NET_DEPTH, RUNUP_SECONDS,
   SPOT_Z, spread, step, curlAt, flightPoint, type Game, type GameEvent, type Input,
@@ -584,9 +585,10 @@ function seatFans(): Fan[] {
 }
 
 /** Thousands of painted supporters as instanced cards; they rise with their arms up after a goal. */
-function Crowd({ game, atlas }: { game: Game; atlas: THREE.Texture }) {
+function Crowd({ game, atlas, thin }: { game: Game; atlas: THREE.Texture; thin: boolean }) {
   const mesh = useRef<THREE.InstancedMesh>(null);
-  const fans = useMemo(seatFans, []);
+  // Medium leaves every third seat empty.
+  const fans = useMemo(() => seatFans().filter((_, index) => !thin || index % 3 !== 0), [thin]);
   const cheering = useMemo(() => ({ value: 0 }), []);
   const temp = useMemo(() => new THREE.Object3D(), []);
   const geometry = useMemo(() => {
@@ -805,6 +807,7 @@ function Pitch({ turf }: { turf: THREE.MeshStandardMaterial | null }) {
 }
 
 function Stadium({ game }: { game: Game }) {
+  const { low, medium } = useGraphicsQuality();
   const model = useModel(stadiumModel);
   const sculpted = useMemo(() => {
     if (!model) return null;
@@ -857,15 +860,19 @@ function Stadium({ game }: { game: Game }) {
       </mesh>
       <Pitch turf={sculpted?.turf ?? null} />
       {sculpted ? <primitive object={sculpted.clone} /> : null}
-      {sculpted?.atlas ? <Crowd game={game} atlas={sculpted.atlas} /> : null}
-      <Flashes game={game} />
-      {[-1, 1].map((side) => (
-        <group key={side}>
-          <Glow position={[side * 9.4, 8.15, -14.6]} size={7.5} tint="#bfdcff" strength={0.85} />
-          <Glow position={[side * 9.4, 8.15, -14.5]} size={2.6} tint="#ffffff" strength={0.6} />
-          <LightShaft from={[side * 9.4, 8.0, -14.4]} to={[side * 1.5, 0, 1]} />
-        </group>
-      ))}
+      {sculpted?.atlas && !low ? <Crowd key={medium ? "thin" : "full"} thin={medium} game={game} atlas={sculpted.atlas} /> : null}
+      {low ? null : <Flashes game={game} />}
+      {low ? null : (
+        <>
+          {[-1, 1].map((side) => (
+            <group key={side}>
+              <Glow position={[side * 9.4, 8.15, -14.6]} size={7.5} tint="#bfdcff" strength={0.85} />
+              <Glow position={[side * 9.4, 8.15, -14.5]} size={2.6} tint="#ffffff" strength={0.6} />
+              <LightShaft from={[side * 9.4, 8.0, -14.4]} to={[side * 1.5, 0, 1]} />
+            </group>
+          ))}
+        </>
+      )}
     </group>
   );
 }
@@ -1154,7 +1161,7 @@ function DrawnPath({ game }: { game: Game }) {
   );
 }
 
-function Ball({ game }: { game: Game }) {
+function Ball({ game, paused }: { game: Game; paused: boolean }) {
   const ball = useRef<THREE.Mesh>(null);
   const model = useModel(ballModel);
   const sculpted = useMemo(() => {
@@ -1175,7 +1182,7 @@ function Ball({ game }: { game: Game }) {
   const temp = useMemo(() => new THREE.Object3D(), []);
   useFrame((_, dt) => {
     const b = ball.current;
-    if (!b) return;
+    if (paused || !b) return;
     b.position.set(game.ball.x, game.ball.y, game.ball.z);
     if (game.phase === "flight" || game.loose) {
       const speed = game.phase === "flight" ? 20 : Math.min(14, Math.hypot(game.velocity.x, game.velocity.z) * 3);
@@ -1215,7 +1222,7 @@ function Ball({ game }: { game: Game }) {
         <sphereGeometry args={[1, 10, 8]} />
         <meshBasicMaterial color="#ffe08a" transparent opacity={0.32} depthWrite={false} toneMapped={false} />
       </instancedMesh>
-      <CurlTrail game={game} />
+      <CurlTrail game={game} paused={paused} />
       {sculpted ? (
         <primitive ref={ball} object={sculpted} />
       ) : (
@@ -1231,7 +1238,7 @@ function Ball({ game }: { game: Game }) {
 const CURL_TRAIL = 40;
 
 /** A continuous luminous ribbon behind a curved shot, sampled along its flight so it stays smooth at any frame rate. */
-function CurlTrail({ game }: { game: Game }) {
+function CurlTrail({ game, paused }: { game: Game; paused: boolean }) {
   const glow = useRef<THREE.Mesh>(null);
   const core = useRef<THREE.Mesh>(null);
   const fade = useRef(0);
@@ -1248,6 +1255,7 @@ function CurlTrail({ game }: { game: Game }) {
   };
   const geometry = useMemo(() => ({ glow: make(), core: make() }), []);
   useFrame((_, dt) => {
+    if (paused) return;
     const shot = game.shot;
     const curved = Boolean(shot && Math.abs(shot.curve) > 0.05);
     const flying = game.phase === "flight" && curved;
@@ -1338,6 +1346,7 @@ function Confetti({ game }: { game: Game }) {
 // ---------- scene ----------
 
 export function PenaltyWorld({ game, input, paused, onEvents, onFrame }: Props) {
+  const { low } = useGraphicsQuality();
   const keeper = useRef<Rig>(null);
   const striker = useRef<Rig>(null);
   const keeperShadow = useRef<THREE.Mesh>(null);
@@ -1350,6 +1359,7 @@ export function PenaltyWorld({ game, input, paused, onEvents, onFrame }: Props) 
 
   // Runs before the other animations so everything draws the same moment.
   useFrame((_, delta) => {
+    if (paused) return;
     const dt = Math.min(delta, 0.1);
     if (input.pointer) {
       aimRay.ndc.set(input.pointer.x, input.pointer.y);
@@ -1391,10 +1401,8 @@ export function PenaltyWorld({ game, input, paused, onEvents, onFrame }: Props) 
         game.aim = { ...drawn.target };
       }
     }
-    if (!paused) {
-      const events = step(game, input, dt);
-      if (events.length > 0) onEvents(events);
-    }
+    const events = step(game, input, dt);
+    if (events.length > 0) onEvents(events);
     onFrame();
 
     // Frame the goal whatever the stage shape, then lean in while the ball flies.
@@ -1412,7 +1420,7 @@ export function PenaltyWorld({ game, input, paused, onEvents, onFrame }: Props) 
   }, -1);
 
   useFrame(() => {
-    if (!keeper.current || !striker.current) return;
+    if (paused || !keeper.current || !striker.current) return;
     animateKeeper(keeper.current, game);
     animateStriker(striker.current, game);
     const ghost = game.phase === "flight" || game.phase === "result" ? 0.28 : 1;
@@ -1449,8 +1457,8 @@ export function PenaltyWorld({ game, input, paused, onEvents, onFrame }: Props) 
       <CrownTarget game={game} />
       <Reticle game={game} />
       <DrawnPath game={game} />
-      <Ball game={game} />
-      <Confetti game={game} />
+      <Ball game={game} paused={paused} />
+      {low ? null : <Confetti game={game} />}
     </>
   );
 }

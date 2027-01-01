@@ -6,9 +6,13 @@ One Expo React Native TypeScript app runs the games on web, Android, and iOS. A 
 
 Repository: [https://github.com/Jayesh-Gaming-World/Game-Arena](https://github.com/Jayesh-Gaming-World/Game-Arena)
 
+**New collaborator?** Start with [Roles & Responsibilities: Maintainer vs. Collaborators](CONTRIBUTING.md#roles--responsibilities-maintainer-vs-collaborators) in the contributor guide, then follow the [development workflow](AGENTS.md). The same rules apply to people and to any AI coding assistant.
+
+Submitting a PR from your own fork? [Set up GitHub and Game Arena Feedback for your coding assistant](CONTRIBUTING.md).
+
 ## The games
 
-The Game Arena home shows two rows of four game cards. Cards with a game behind them say **PLAY NOW**; the rest say **COMING SOON**.
+The lobby has 12 playable games. Each tile shows its multiplayer mode. **Live 1v1** connects two players in real time, **2P Turns** alternates turns, and **2P Duel** compares scores.
 
 | Game | What it is |
 | --- | --- |
@@ -19,11 +23,15 @@ The Game Arena home shows two rows of four game cards. Cards with a game behind 
 | **Penalty Kings** | 3D 10-kick penalty shootout where you draw straight or curved shots and time the green power bar to bend the ball past the keeper. |
 | **Strike Zone** | Bowling with its own leaderboard, daily challenges, and fullscreen play. |
 | **Cricket Smash** | Interactive cricket with 360-degree batting, customizable field placements, bowling, live stats and team scorecards, its own leaderboard, and daily challenges. |
-| **Hyper Puck** | 3D arcade air hockey against the computer (Rookie, Pro, Legend). First to 7, with bank shot and power smash bonuses. |
+| **Hyper Puck** | Air hockey against a live opponent or the computer, with bank shots and power smashes. |
+| **Pool Masters** | Line up shots and take turns on a shared pool table. |
+| **Spin Clash** | Trade table tennis shots in a live rally. |
+| **Arrow Legends** | Aim at targets and compete for the higher archery score. |
+| **Mini Golf Paradise** | Line up putts and compare scores across the course. |
 
 ### Fast Hoops
 
-- Shoot free throws in 3D from a first-person view, holding the ball in your own arms. A game is 10 free throws.
+- Shoot free throws in 3D from a first-person view, holding the ball in your own hands. A curved arrow from the ball shows your aim. A game is 10 free throws.
 - Lock the power meter in the green (Lock power, Space, or Enter), then lock the accuracy meter in the green (Shoot, Space, or Enter) to release the ball along a 3D arc.
 - Aim left or right with the arrow keys or A/D. The hoop moves to a new spot in the lane before each shot.
 - Power matters: too little falls short, far too much bounces off the backboard. The camera follows the ball to the hoop.
@@ -50,8 +58,10 @@ The Game Arena home shows two rows of four game cards. Cards with a game behind 
 
 - Race a red sports car along a coastal road at sunset. The car speeds up by itself; steer with the arrow keys, A/D, or by dragging.
 - Hold Space, Up, or W to use nitro boost, which is faster and scores double for distance. Refill nitro with blue bottles or by passing close to other cars.
-- Near misses score points and build combos of up to 5 times. Every kilometre is a checkpoint worth 500 points, and the road gets faster and busier.
+- Near misses score points and build combos of up to 5 times. A near-miss streak multiplies every point earned: 1.1x from 10 in a row, 1.2x from 25, and 1.5x from 100. It ends on a crash or after 10 seconds without a near miss. Every kilometre is a checkpoint worth 500 points, and the road gets faster and busier.
 - Your car survives 2 crashes; the third ends the run.
+- Open the Garage from the start or results screen to buy and choose cars with AC. A better car multiplies the whole Solo score: Dune GT 1.1x (75 AC), Midnight RS 1.25x (200 AC), Solar One 1.5x (500 AC). You keep the cars you buy. In online races you drive your chosen car, but every car scores the same.
+- Online, two players race on the same road for 90 seconds with the same traffic. You see the rival's blue car and the gap to it. The cars pass through each other, and the highest score wins.
 
 ### Penalty Kings
 
@@ -82,10 +92,10 @@ The Game Arena home shows two rows of four game cards. Cards with a game behind 
 - **Per-game leaderboards.** Fast Hoops, Strike Zone, Cricket Smash, and Penalty Kings each keep their own leaderboard, stored in Postgres.
 - **Daily challenges and Arena Currency.** Each game offers its own daily challenges that award Arena Currency (AC) when completed. The day resets at midnight Pacific time, and each reward is paid once per wallet per day. AC is shown with a gold AC coin.
 - **Fullscreen play.** A maximize/minimize button expands a game to fill the window and brings it back.
-- **Settings.** Music volume, Game volume, and a custom player name.
+- **Settings.** Music volume, Game volume, a custom player name, and signed-in account data export and deletion.
 - **Top bar.** Each game's top bar gives quick access to Game Arena, Leaderboard, Feedback, Challenges, Settings, and How to play.
 - **Lobby music.** The Game Arena home plays a rotating playlist of soft lobby music, with gentle crossfades between tracks.
-- **Sign in.** On a first visit, Sign in to Game Arena offers Google, Facebook, Apple, or Continue as guest. Signed-in visits restore the saved name and score history; guests enter a name once and it is remembered on the device.
+- **Sign in.** On a first visit, Sign in to Game Arena offers Google, Facebook, or Continue as guest. Apple Sign-In is not offered in the current release. Signed-in visits restore the saved name and score history; guests enter a name once and it is remembered on the device.
 - **Feedback.** Send a bug report or feature request from the arena or a game. Saved feedback records which screen it came from.
 - **Winter look.** The arena home has Blender-rendered cabin wood walls, icicles, a garland with colored lights, glass ornaments, and falling snowflakes.
 
@@ -99,18 +109,25 @@ npm start
 
 The API and web game are then at [http://127.0.0.1:8000](http://127.0.0.1:8000). Scores, leaderboard data, score-submission limits, feedback, signed-in player accounts, Arena Currency, and daily challenge progress are stored in Postgres through `DATABASE_URL`.
 
-Google, Facebook, and Apple sign-in need these environment variables on the API:
+Google and Facebook sign-in need these environment variables on the API:
 
 | Variable | Purpose |
 | --- | --- |
 | `GOOGLE_CLIENT_ID` | Google OAuth client ID |
+| `DEV_MODE_EMAILS` | Comma-separated emails that get Developer mode. Works only with a Google sign-in whose email Google has verified; leave empty to turn it off |
+| `DEV_AC_RELOAD_EMAILS` | Comma-separated emails allowed to use Developer > Reload AC, which adds AC to any signed-in account for production testing. Each email must also be in `DEV_MODE_EMAILS`; leave empty to turn it off |
 | `FACEBOOK_APP_ID` | Facebook app ID |
 | `FACEBOOK_APP_SECRET` | Facebook app secret, kept on the server |
-| `APPLE_CLIENT_ID` | Apple Services ID |
 
-If a provider is not configured, its button stays on the login popup and reports that sign-in is not set up yet. Guest play does not need these values.
+If Google or Facebook is not configured, choosing it reports that sign-in is not set up yet. Apple Sign-In is disabled for the current release and is not shown in the sign-in dialog, so `APPLE_CLIENT_ID` is not needed. Guest play does not need these values.
+
+## Web model builds
+
+Use Node 22.15+ for the web build. Both Docker and Vercel run `npm run build` to export the game, check startup chunks, pack full-quality models and verify the decoder. Original GLBs remain available as fallbacks. With `VERCEL=1`, the worker can inflate gzip-packed files directly. Docker generates additional gzip variants for FastAPI to serve through content negotiation.
 
 ## Docker
+
+If you renamed an existing checkout to `Game-Arena`, keep the original Compose project name in your local `.env` before rebuilding. For example, use `COMPOSE_PROJECT_NAME=mini-basketball` if that was the previous project name. This keeps Compose connected to the existing Postgres volume. New checkouts can use the default project name.
 
 ```bash
 docker compose up -d --build
@@ -128,11 +145,13 @@ That builds and starts Postgres and the FastAPI backend with the Expo web game o
 | `GET` | `/api/cricket/leaderboard` | Top Cricket Smash scores |
 | `GET` | `/api/stats` | Sessions played, best score, average |
 | `GET` | `/api/scores/{id}` | One saved score |
-| `GET` | `/api/auth/providers` | Which Google, Facebook, and Apple logins are configured |
+| `GET` | `/api/auth/providers` | Which Google and Facebook logins are configured (Apple is reported too, but Apple Sign-In is disabled in the current release) |
 | `POST` | `/api/auth/login` | Sign in and restore a returning player |
 | `GET` | `/api/me` | Signed-in name, best score, and games played |
 | `POST` | `/api/me/name` | Change the signed-in display name |
 | `POST` | `/api/auth/logout` | End the current session |
+| `GET` | `/api/account/data` | Download the signed-in player's own account data |
+| `POST` | `/api/account/delete` | Delete the signed-in account after `{"confirm":"DELETE"}` |
 | `GET` | `/api/wallet` | Arena Currency balance and today's Fast Hoops challenges |
 | `POST` | `/api/wallet/play` | Return the wallet and today's challenges when a game starts |
 | `POST` | `/api/wallet/streak` | Return the wallet (kept for older clients) |
@@ -140,6 +159,9 @@ That builds and starts Postgres and the FastAPI backend with the Expo web game o
 | `GET` / `POST` | `/api/wallet/bullseye` | Bullseye daily challenges |
 | `GET` / `POST` | `/api/wallet/galaxy` | Galaxy Blitz daily challenges |
 | `GET` / `POST` | `/api/wallet/turbo` | Turbo Rush daily challenges |
+| `GET` | `/api/wallet/turbo/garage` | Turbo Rush cars: prices, cars owned and the car in use |
+| `POST` | `/api/wallet/turbo/garage/buy` | Buy a car with AC and drive it. Repeating a purchase does not charge again |
+| `POST` | `/api/wallet/turbo/garage/drive` | Choose an owned car |
 | `GET` / `POST` | `/api/wallet/bowling` | Strike Zone daily challenges |
 | `GET` / `POST` | `/api/wallet/cricket` | Cricket Smash daily challenges |
 | `GET` / `POST` | `/api/wallet/penalty` | Penalty Kings daily challenges |
@@ -174,7 +196,7 @@ Server tools live in `backend/tools/`. The first tool is feedback.
   "kind": "ui",
   "priority": "P1",
   "message": "The shot meter froze after the third free throw.",
-  "player_name": "Jayesh",
+  "reporter": "Jayesh",
   "platform": "web",
   "source": "game"
 }
@@ -182,9 +204,9 @@ Server tools live in `backend/tools/`. The first tool is feedback.
 
 All categories are private. Kinds are `bug`, `feature`, `ui`, `gameplay`, `accessibility`, `performance`, `security`, `privacy`, `compliance` and `operations`. Priority is P0 (critical), P1 (high), P2 (medium, default) or P3 (low).
 
-Signed-in users see their own reports. Guests use a random UUID v4 in X-Feedback-Session held in app memory. Refreshing or leaving the guest session clears access. Submissions without an account or session key remain reviewer-only. Names, IPs and wallet IDs do not grant access. Earlier reports have no verified owner and remain reviewer-only. New submissions use a separate table with the original ID sequence. Retire old deployments connected to the same database, since their old endpoints can still expose legacy rows.
+The report names who filed it in `reporter`. Older clients may still send the legacy `player_name`, which is accepted as an alias for `reporter`; responses use `reporter`. A signed-in player's report name is tagged with the session's account provider, such as `Ada (Google)`; reports filed through the Feedback MCP are tagged `(GitHub)`. Guest names are stored as sent, so a tag on a guest report is not verified. Signed-in users see their own reports. Guests use a random UUID v4 in X-Feedback-Session held in app memory. Refreshing or leaving the guest session clears access. Submissions without an account or session key remain reviewer-only. Names, IPs and wallet IDs do not grant access. Earlier reports have no verified owner and remain reviewer-only. New submissions use a separate table with the original ID sequence. Retire old deployments connected to the same database, since their old endpoints can still expose legacy rows.
 
-Set a separate random `FEEDBACK_REVIEW_TOKEN` on each API server. Without it, reviewer operations are disabled. Use the `X-Feedback-Review-Token` header over HTTPS for the complete backlog and all triage and resolution calls. Never put it in the web client or feedback text. The reporter sees PR and implementation details. Use `fixed` for a submitted PR and `closed` after verification. Deploy the backend before the client. For private audit submissions use POST `/api/feedback/private` and never fall back to the legacy URL.
+Set a separate random `FEEDBACK_REVIEW_TOKEN` on each API server. Without it, reviewer operations are disabled. Use the `X-Feedback-Review-Token` header over HTTPS for the complete backlog and all triage and resolution calls. Never put it in the web client or feedback text. The reporter sees PR and implementation details. For a PR from a fork, keep feedback `in_progress` until merge, mark it `fixed` after merge and `closed` after verification. Deploy the backend before the client. For private audit submissions use POST `/api/feedback/private` and never fall back to the legacy URL.
 
 `source` is `arena` or `game` and records which screen sent the item. If `source` is omitted, it is stored as `game`. New feedback starts with `status` `open` and empty `pr_details` and `implementation` values. Feedback is stored in Postgres.
 
@@ -208,6 +230,9 @@ Tests truncate tables. Use a disposable local PostgreSQL database named `arena_t
 export TEST_DATABASE_URL=postgres://arena_ci:local_ci_only@127.0.0.1:5432/arena_test
 npm test
 ```
+
+GitHub Actions runs path-scoped browser checks on pull requests and the full
+browser suite after every merge to `main`. See [docs/ci.md](docs/ci.md#path-scoped-pull-request-ci-and-full-post-merge-ci-on-main).
 
 ## Android
 
@@ -247,6 +272,24 @@ The simulator API URL defaults to `http://127.0.0.1:8000`. On a physical device,
 | `npm run build:ios` | Generate the Expo iOS project at `client/ios` |
 | `docker compose up -d --build` | Build and run Postgres, the FastAPI backend, and the web game |
 
+### Send a collaborator PR
+
+If your branch is on a personal fork, follow the [draft PR checklist](CONTRIBUTING.md#open-the-draft). When using the CLI helper in an isolated checkout, pass `--main-dir <isolated-main> --no-rebuild` when opening or resuming a fork PR.
+
+Run `tools/send-collab-pr` from a committed feature branch with Python 3, Git, and an authenticated GitHub CLI (`gh auth login`). Use a GitHub HTTPS or SSH `origin` pointing to your fork or the main Game Arena repository. If you have an `upstream` remote, point it at Game Arena. Keep a local `main` branch.
+
+```bash
+tools/send-collab-pr
+tools/send-collab-pr feature/example --no-rebuild
+tools/send-collab-pr --pr 123
+```
+
+The command pushes the specified commit and opens or reuses its PR against Game Arena main. It uses the commit subject and body unless you supply `--title` and `--body`. Use `--sha` with at least seven characters to pin a reviewed revision. Leave the terminal open while it polls every 30 seconds. It never merges the PR. Resume with `--pr NUMBER` and repeat any checkout and rebuild options.
+
+After a confirmed merge it fast-forwards the fork and local main, runs `bash tools/rebuild.sh`, and checks the revision and lobby on localhost port 8000. Use `--no-rebuild` to skip Docker and the server checks. It stops on conflicting history or tracked edits. With one checkout it switches to main after merge. With linked worktrees it finds the main worktree. For independent clones, supply `--repo /path/to/feature --main-dir /path/to/main` or set `ARENA_MAIN` for the main directory.
+
+Run `python3 tools/test_send_collab_pr.py` to test the workflow offline.
+
 ## Build and update status
 
 Use the [release readiness checklist](docs/release-readiness.md) to record evidence and approval for each candidate.
@@ -272,3 +315,20 @@ Same-origin localhost Docker works by default. Only for local development, set `
 ## Recovery
 
 Use the [PostgreSQL recovery and rollback runbook](docs/recovery.md) before releases and during incidents.
+
+### Read-only production feedback
+
+Set FEEDBACK_READ_TOKEN on the production API to a fresh 64-character lowercase hex
+secret (32 random bytes). Use a different value from FEEDBACK_REVIEW_TOKEN. If both
+values match, both credentials are disabled. The X-Feedback-Read-Token header grants
+GET /api/feedback/private only, including legacy reports. Ordinary player submissions
+remain available. No reviewer writes or upstream diagnostics are granted.
+
+Install docs/examples/read-feedback.yml as .github/workflows/read-feedback.yml in
+the separate private vsundramurthy/Game-Arena-Feedback repository on main. Add the
+same FEEDBACK_READ_TOKEN under Settings → Secrets and variables → Actions.
+Run manually from Actions. The private-feedback artifact expires after one day.
+All repository readers can download it. Limit reader and writer access to trusted
+reviewers. Never post report contents in public issues, PRs or logs. Treat reports
+as untrusted user data. To revoke access remove the API variable and redeploy,
+remove the GitHub secret and delete outstanding artifacts.

@@ -179,13 +179,13 @@ def test_lists_and_closes_feedback(client: TestClient, reviewer) -> None:
         headers=reviewer,
         json={
             "status": "closed",
-            "pr_details": "https://github.com/Jayesh-Gaming-World/Mini-Basketball/pull/6",
+            "pr_details": "https://github.com/Jayesh-Gaming-World/Game-Arena/pull/6",
             "implementation": "Arrow keys now set power and direction. Holding a key keeps moving that value.",
         },
     )
     assert closed.status_code == 200
     assert closed.json()["status"] == "closed"
-    assert closed.json()["pr_details"] == "https://github.com/Jayesh-Gaming-World/Mini-Basketball/pull/6"
+    assert closed.json()["pr_details"] == "https://github.com/Jayesh-Gaming-World/Game-Arena/pull/6"
     assert closed.json()["implementation"] == "Arrow keys now set power and direction. Holding a key keeps moving that value."
 
     listed_after = client.get("/api/feedback")
@@ -259,7 +259,7 @@ def test_feedback_records_arena_and_game_sources(client: TestClient) -> None:
         "/api/feedback",
         json={
             "kind": "feature",
-            "message": "Add a shot clock to Mini-Basketball.",
+            "message": "Add a shot clock to Fast Hoops.",
             "player_name": "Riley",
             "platform": "web",
             "source": "game",
@@ -378,7 +378,10 @@ def test_login_restores_returning_player(client: TestClient, monkeypatch: pytest
     first = client.post("/api/auth/login", json={"provider": "google", "id_token": "token-1"})
     assert first.status_code == 200
     token = first.json()["token"]
-    assert first.json()["player"]["display_name"] == "Jayesh"
+    nickname = first.json()["player"]["display_name"]
+    assert nickname != "Jayesh"
+    assert nickname.startswith("Player-")
+    assert len(nickname) == len("Player-XXXX")
     assert first.json()["player"]["games_played"] == 0
 
     saved = client.post(
@@ -396,13 +399,13 @@ def test_login_restores_returning_player(client: TestClient, monkeypatch: pytest
 
     restored = client.get("/api/me", headers={"Authorization": f"Bearer {token}"})
     assert restored.status_code == 200
-    assert restored.json()["display_name"] == "Jayesh"
+    assert restored.json()["display_name"] == nickname
     assert restored.json()["best_score"] == 8
     assert restored.json()["games_played"] == 1
 
     again = client.post("/api/auth/login", json={"provider": "google", "id_token": "token-2"})
     assert again.status_code == 200
-    assert again.json()["player"]["display_name"] == "Jayesh"
+    assert again.json()["player"]["display_name"] == nickname
     assert again.json()["player"]["best_score"] == 8
     assert again.json()["player"]["games_played"] == 1
 
@@ -443,6 +446,63 @@ def post_shot(client: TestClient, event_id: str, made: bool, finished: bool = Fa
         headers=headers,
         json={"event_id": event_id, "made": made, "session_finished": finished},
     )
+
+
+@pytest.mark.parametrize("account", [False, True], ids=["guest", "account"])
+def test_concurrent_first_wallet_requests(client: TestClient, monkeypatch: pytest.MonkeyPatch, account: bool) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from psycopg import Connection
+
+    from app import auth
+
+    headers = GUEST_HEADERS
+    if account:
+        monkeypatch.setattr(
+            auth,
+            "verify_google",
+            lambda _: {"provider_user_id": "new-player", "display_name": "Sam"},
+        )
+        login = client.post("/api/auth/login", json={"provider": "google", "id_token": "wallet-test"})
+        assert login.status_code == 200
+        headers = {"Authorization": "Bearer " + login.json()["token"]}
+
+    # Pause /play after its initial lookup misses. Let the wallet read create
+    # the row and commit some progress before /play attempts its own insert.
+    waiting, resume = Event(), Event()
+    execute = Connection.execute
+
+    def delay_first_insert(connection, query, *args, **kwargs):
+        if not waiting.is_set() and str(query).lstrip().startswith("INSERT INTO wallets "):
+            waiting.set()
+            assert resume.wait(timeout=10)
+        return execute(connection, query, *args, **kwargs)
+
+    monkeypatch.setattr(Connection, "execute", delay_first_insert)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        play = pool.submit(client.post, "/api/wallet/play", headers=headers)
+        try:
+            assert waiting.wait(timeout=10)
+            assert client.get("/api/wallet", headers=headers).status_code == 200
+            assert post_shot(client, "first-shot", True, headers=headers).status_code == 200
+            with db.get_connection() as connection:
+                wallet = connection.execute(
+                    "UPDATE wallets SET balance = 23, player_name = 'Sam' RETURNING id"
+                ).fetchone()
+        finally:
+            resume.set()
+        response = play.result()
+    assert response.status_code == 200
+    assert response.json()["balance"] == 23
+    with db.get_connection() as connection:
+        assert connection.execute("SELECT id, balance, player_name FROM wallets").fetchall() == [
+            {"id": wallet["id"], "balance": 23, "player_name": "Sam"}
+        ]
+        progress = connection.execute(
+            "SELECT wallet_id, shots_made FROM daily_challenge_progress WHERE shots_made > 0"
+        ).fetchall()
+        assert progress == [{"wallet_id": wallet["id"], "shots_made": 1}]
 
 
 def set_today_challenge(challenge_id: str) -> None:
@@ -675,7 +735,10 @@ def test_feedback_guest_isolation(client, reviewer, monkeypatch):
     assert client.post(path + "/close", headers=reviewer, json=resolution).status_code == 200
     mine = client.get("/api/feedback/mine")
     assert "no-store" in mine.headers["cache-control"]
-    assert mine.json() == [{**saved.json(), **patch, **resolution}]
+    # The reviewer token names no person, so the fixer stays empty; in_progress_at is stamped.
+    [mine_row] = mine.json()
+    assert mine_row["in_progress_at"] is not None
+    assert mine_row == {**saved.json(), **patch, **resolution, "in_progress_at": mine_row["in_progress_at"]}
     del client.headers["X-Feedback-Session"]
     for route in ["/api/feedback", "/api/feedback/mine"]:
         assert client.get(route, headers={"X-Guest-Id": "Sam"}).json() == []
@@ -788,3 +851,117 @@ def test_login_throttle(client):
     assert result.headers["retry-after"] == "60"
     with db.get_connection() as connection:
         connection.execute("TRUNCATE login_limits")
+
+
+def test_feedback_read_only_access(client, reviewer, monkeypatch):
+    token = "reader-test-" * 4
+    reader = {"X-Feedback-Read-Token": token}
+    url = "/api/feedback/private"
+    monkeypatch.setenv("FEEDBACK_READ_TOKEN", token)
+    for name in ("Sam", "Lee"):
+        client.headers["X-Feedback-Session"] = str(uuid4())
+        payload = {"kind": "bug", "message": "Private note", "platform": "web", "player_name": name}
+        assert client.post(url, json=payload).status_code == 201
+    response = client.get(url, headers=reader)
+    assert response.status_code == 200
+    assert "no-store" in response.headers["cache-control"]
+    assert len(response.json()) == 2
+    assert response.json() == client.get(url, headers=reviewer).json()
+    path = f"/api/feedback/{response.json()[0]['id']}"
+    for headers in [reader, {"X-Feedback-Review-Token": token}]:
+        assert client.get("/api/version/upstream", headers=headers).status_code == 403
+        assert client.post(path + "/triage", headers=headers, json={"priority": "P1"}).status_code == 403
+        resolution = {"status": "fixed", "pr_details": "PR 42", "implementation": "Added validation."}
+        assert client.post(path + "/close", headers=headers, json=resolution).status_code == 403
+    monkeypatch.delenv("FEEDBACK_REVIEW_TOKEN")
+    assert client.get(url, headers=reader).status_code == 200
+    monkeypatch.delenv("FEEDBACK_READ_TOKEN")
+    assert client.get(url, headers=reader).status_code == 403
+
+
+def test_leaderboard_keeps_best_attempt_before_limit_and_preserves_history(client: TestClient) -> None:
+    """The limit belongs to distinct ranked players, not raw attempts."""
+    ids = []
+    for name, score in [("GuestOne", 60), ("GuestOne", 55), ("GuestTwo", 52), ("GuestThree", 40)]:
+        saved = client.post("/api/scores", json={"game": "arrow_legends", "player_name": name, "score": score, "platform": "web"})
+        assert saved.status_code == 201, saved.text
+        ids.append(saved.json()["id"])
+    board = client.get("/api/leaderboard?game=arrow_legends&limit=2")
+    assert board.status_code == 200
+    assert [(row["rank"], row["player_name"], row["score"]) for row in board.json()] == [
+        (1, "GuestOne", 60), (2, "GuestTwo", 52),
+    ]
+    assert client.get("/api/stats?game=arrow_legends").json() == {
+        "games_played": 4, "best_score": 60, "average_score": 51.8,
+    }
+    assert [client.get(f"/api/scores/{score_id}").json()["id"] for score_id in ids] == ids
+
+
+def test_leaderboard_ranks_accounts_by_id_and_does_not_merge_guest_names(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An account's identity survives a rename; guest names cannot suppress a real account."""
+    from app import auth
+
+    monkeypatch.setattr(auth, "verify_google", lambda token: {"provider_user_id": token, "display_name": "Private Name"})
+    login = client.post("/api/auth/login", json={"provider": "google", "id_token": "qe-board-account-one"})
+    assert login.status_code == 200, login.text
+    account = {"Authorization": "Bearer " + login.json()["token"]}
+    first_name = client.post("/api/account/gamer-id", headers=account, json={"gamer_id": "SolarFox"})
+    assert first_name.status_code == 200, first_name.text
+
+    def save(name, score, headers=None):
+        response = client.post("/api/scores", headers=headers, json={"game": "arrow_legends", "player_name": name, "score": score, "platform": "web"})
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    best = save("Ignored", 66, account)
+    renamed = client.post("/api/account/gamer-id", headers=account, json={"gamer_id": "NeonLynx"})
+    assert renamed.status_code == 200, renamed.text
+    save("Ignored", 63, account)
+    client.cookies.clear()
+    # A distinct anonymous user can pick the same display name. Keep the signed-in
+    # account's score separate rather than letting the guest suppress it.
+    save("NeonLynx", 70)
+    save("NeonLynx", 59)
+    login = client.post("/api/auth/login", json={"provider": "google", "id_token": "qe-board-account-two"})
+    assert login.status_code == 200, login.text
+    other = {"Authorization": "Bearer " + login.json()["token"]}
+    chosen = client.post("/api/account/gamer-id", headers=other, json={"gamer_id": "SolarOtter"})
+    assert chosen.status_code == 200, chosen.text
+    save("Ignored", 64, other)
+    board = client.get("/api/leaderboard?game=arrow_legends")
+    assert board.status_code == 200
+    assert [(row["rank"], row["player_name"], row["score"]) for row in board.json()] == [
+        (1, "NeonLynx", 70), (2, "NeonLynx", 66), (3, "SolarOtter", 64),
+    ]
+    assert all("user_id" not in row and "guest_id" not in row for row in board.json())
+    assert client.get(f"/api/scores/{best['id']}").json()["player_name"] == "NeonLynx"
+
+
+def test_cricket_leaderboard_best_row_metadata_and_deterministic_ties(client: TestClient) -> None:
+    """Keep overs/result from the actual winning attempt and sort tied scores consistently."""
+    records = []
+    for name, score, overs, result in [
+        ("CricketerOne", 40, 2, "won"),
+        ("CricketerOne", 40, 4, "lost"),
+        ("CricketerTwo", 40, 6, "tied"),
+        ("CricketerOne", 30, 6, "lost"),
+    ]:
+        saved = client.post("/api/cricket/scores", json={"player_name": name, "score": score, "platform": "web", "overs": overs, "result": result})
+        assert saved.status_code == 201, saved.text
+        records.append(saved.json()["id"])
+    # Exercise the exact same timestamp edge case in the disposable database.
+    with db.get_connection() as connection:
+        connection.execute("UPDATE scores SET created_at = TIMESTAMPTZ '2026-01-01 00:00:00+00' WHERE id = ANY(%s)", (records,))
+        connection.commit()
+    board = client.get("/api/cricket/leaderboard?limit=2")
+    assert board.status_code == 200
+    assert [(row["rank"], row["player_name"], row["score"], row["overs"], row["result"]) for row in board.json()] == [
+        (1, "CricketerOne", 40, 2, "won"), (2, "CricketerTwo", 40, 6, "tied"),
+    ]
+    generic = client.get("/api/leaderboard?game=cricket&limit=2")
+    assert generic.status_code == 200
+    assert [(row["rank"], row["player_name"], row["score"]) for row in generic.json()] == [
+        (1, "CricketerOne", 40), (2, "CricketerTwo", 40),
+    ]
+    assert client.get("/api/leaderboard?game=arrow_legends").json() == []
+    assert client.get("/api/stats?game=cricket").json()["games_played"] == 4

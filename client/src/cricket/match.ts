@@ -1,8 +1,10 @@
+import { maxLives } from "../hardcore.ts";
+
 export const rope = 58;
 export const windup = 0.85;
 export const swingTime = 0.12;
 export type Stroke = "Drive" | "Loft";
-export type Swing = { stroke: Stroke; at: number; aim?: number };
+export type Swing = { stroke: Stroke; at: number; aim?: number; power?: boolean };
 export type Delivery = { speed: number; line: number; bounce: number; turn: number };
 export type Result = {
   fielder?: number;
@@ -115,6 +117,20 @@ export function fieldTime(play:Play){
   return (play.time-contact(play.delivery))*1.65;
 }
 
+/** Largest simulation step per frame, so a slow frame cannot skip past the shot. */
+export const maxDeliveryStep=.05;
+// Once a solo bowler has released the ball, no timing input remains. Allow
+// bounded catch-up at low frame rates while leaving the timing window intact.
+export const maxReleasedDeliveryStep=.25;
+/**
+ * Advance a live delivery clock by one frame. While a modal blocks the game
+ * (Feedback, Settings, the loading screen, ...) the clock is frozen, so the
+ * bowler's run-up, the ball, the shot-timing meter and the result all wait.
+ */
+export function advanceDelivery(time:number,dt:number,paused:boolean,releasedSoloBowling=false){
+  return paused?time:time+Math.min(releasedSoloBowling?maxReleasedDeliveryStep:maxDeliveryStep,dt);
+}
+
 export const decisionDelay=1.65;
 export function catchAngle(elapsed:number){
   return Math.PI/2+Math.min(1,Math.max(0,(elapsed-.18)/.62))*1.02;
@@ -131,7 +147,8 @@ export function resolve(d: Delivery, swing?: Swing, field?:Field): Result {
       timing, direction: 0, pace: 0, lift: 0, duration: 0.92 };
   }
   const direction = swing?.aim ?? Math.max(-1.2, Math.min(1.2, error * 5 + d.line * 2.3));
-  const pace = 9 + 17 * accuracy;
+  // The Power Bat boost sends a timed shot off the bat harder.
+  const pace = (9 + 17 * accuracy) * (swing?.power ? 1.2 : 1);
   const lift = loft ? 6 + 13 * accuracy : 1.4 + accuracy;
   const height = incoming(d, contact(d)).y;
   const airborne = (lift + Math.sqrt(lift * lift + 19.62 * height)) / 9.81;
@@ -229,12 +246,13 @@ export function currentRole(first:Role, opening:Innings|null):Role {
   return first==="Batting" ? "Bowling" : "Batting";
 }
 
-export function score(results: Result[], overs: Overs, role: Role, opening:Innings|null=null) {
+export function score(results: Result[], overs: Overs | 1, role: Role, opening:Innings|null=null, hardcore=false) {
   const runs = results.reduce((n, r) => n + r.runs, 0);
   const lost = results.filter(r => r.out).length;
   const target = opening ? opening.runs + 1 : null;
   const remaining = overs * 6 - results.length;
-  const wickets = 10;
+  // Hardcore gives your side a single wicket; the computer keeps all ten.
+  const wickets = maxLives(10, hardcore && role === "Batting");
   const chased = target !== null && runs >= target;
   const done = lost >= wickets || remaining <= 0;
   const complete = done && opening !== null;
@@ -256,6 +274,34 @@ export function bowl(variation: Variation, line: number, at: number): Delivery {
   };
 }
 
+// Online cricket relays controls in alternating delivery / shot pairs.
+// Round once on input. Both seats replay the same recorded choices.
+export const variations: Variation[] = ["Pace", "Yorker", "Spin"];
+const autoAim = 4000;
+export function releaseEvent(variation: Variation, line: number, at: number) {
+  return [variations.indexOf(variation), line, Math.round(Math.min(windup, at) * 1000)];
+}
+
+export function strokeEvent(stroke?: Stroke, at = 0, aim?: number) {
+  return [
+    stroke === "Loft" ? 2 : stroke === "Drive" ? 1 : 0,
+    Math.round(at * 1000),
+    aim === undefined ? autoAim : Math.round(aim * 1000),
+  ];
+}
+
+export function onlineBall([variation, line, ms]: number[], reply?: number[]): Play {
+  const play: Play = { delivery: bowl(variations[variation], line, ms / 1000), time: 0 };
+  if (reply?.[0]) {
+    play.swing = {
+      stroke: reply[0] === 2 ? "Loft" : "Drive",
+      at: reply[1] / 1000,
+      aim: reply[2] === autoAim ? undefined : reply[2] / 1000,
+    };
+  }
+  return play;
+}
+
 // A batter learns repeated deliveries. Well-timed changes of pace widen its error.
 export function computer(d: Delivery, at: number, streak: number, random = Math.random): Swing {
   const control = Math.max(0, 1 - Math.abs(at - release) * 4);
@@ -263,6 +309,10 @@ export function computer(d: Delivery, at: number, streak: number, random = Math.
     / (1 + streak * 0.35);
   const offset = (random() * 2 - 1) * (0.093 + difficulty);
   return { stroke: random() < 0.45 ? "Loft" : "Drive", at: sweetSpot(d) + offset };
+}
+
+export function ballsLeft(balls: number) {
+  return balls + (balls === 1 ? " ball left" : " balls left");
 }
 
 export function currentOver(results:Result[],done:boolean){

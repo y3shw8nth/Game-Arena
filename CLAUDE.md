@@ -1,0 +1,20 @@
+# Game Arena instructions for Claude Code
+
+Read and follow [AGENTS.md](AGENTS.md) and the shared
+[contributor workflow](CONTRIBUTING.md) before doing repository work.
+Use [docs/ci.md](docs/ci.md) for CI and [docs/bot-hooks.md](docs/bot-hooks.md)
+for review, merge and closure tracking.
+
+The same feedback and lifecycle owner protocol applies to every
+collaborator. These links are the canonical rules; this entry point does
+not define a different workflow or change maintainer permissions.
+
+Pull requests run path-scoped browser checks, and every push to `main` runs
+the full browser suite. See
+[path-scoped pull request CI](docs/ci.md#path-scoped-pull-request-ci-and-full-post-merge-ci-on-main)
+for the rules and for handling a post-merge failure on `main`.
+
+Failed GitHub Actions jobs are never rerun. All four mandatory checks and
+every selected path-scoped check that runs on a pull request must pass
+before it is marked ready for review or merged. See
+[No reruns: every selected check must pass](docs/ci.md#no-reruns-every-selected-check-must-pass).

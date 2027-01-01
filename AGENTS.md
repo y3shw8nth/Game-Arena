@@ -1,0 +1,439 @@
+# Game Arena development workflow
+
+Follow these eight steps for each feature, fix or other repository change.
+For work already underway, resume at the last verified step. Questions and
+status checks alone do not start a new task.
+
+See [Roles & Responsibilities: Maintainer vs. Collaborators](CONTRIBUTING.md#roles--responsibilities-maintainer-vs-collaborators)
+for what the maintainer and maintainer bots do, the rules shared by every
+contributor, and which work is always on versus on demand.
+
+Use an agent-owned clone for development, testing and post-merge verification.
+Leave the user's regular checkout (including local `main`) and host port
+`8000` untouched unless the user explicitly requests that specific resource.
+Handle routine syncs and rebuilds in the isolated clone without asking the
+user to run commands.
+
+1. **Track the work.** Find the matching Game Arena feedback report or create
+   one with the requested behavior and acceptance criteria. Mark it
+   `in_progress`, verify the status and record its ID before making changes.
+   Reuse the same report through revisions. When filing a report, include the
+   account provider in parentheses in the reporter name, such as
+   `jayeshVenkat (GitHub)` or `<Name> (Google)`; `create_feedback` adds
+   `(GitHub)` automatically when no provider is given.
+   Before designing or implementing a new game or a cross-game feature, query
+   past learnings with `list_feedback(scope="all_games", has_learning=true)`
+   and `list_feedback(scope="multiplayer", has_learning=true)`, plus any
+   relevant `tag` or `game` filters, so past optimizations are applied from
+   the start. See [Feedback MCP](docs/feedback-mcp.md) for the learning fields
+   and filters.
+   Record structured learning metadata on every report with
+   `triage_feedback` (or `close_feedback`): `scope` (`all_games`,
+   `multiplayer`, `arena_shell` or `single_game`), an optional `game` slug
+   (e.g. `fast_hoops`, `hyper_puck`), short lowercase `tags`, and a concise
+   one-sentence reusable `learning` rule.
+2. **Start from current upstream main.** In the isolated clone, fetch the
+   latest upstream `main` and create a dedicated branch from it. Preserve
+   local edits and secrets. Commit locally and retain the branch through review.
+3. **Test and preview in isolation.** Follow the testing requirements below.
+   For app changes, use a task-specific Docker Compose project and database
+   volume. Choose a free host port other than `8000`. Replace the default
+   `8000:8000` mapping with `127.0.0.1:<port>:8000` and check the effective
+   configuration before starting the preview. Only run `tools/rebuild.sh`
+   with `COMPOSE_PROJECT_NAME` and `COMPOSE_FILE` set to that isolated
+   project and configuration. If Docker is unavailable, build and run the
+   app on the chosen loopback port with a disposable database.
+   Verify the preview's `/api/version` matches the branch commit and
+   exercise the changed behavior. Share the URL, test results and gaps.
+   Rebuild after revisions. For documentation-only changes, check the
+   rendered instructions and links.
+4. **Proceed when asked to ship.** When the requester asks to ship or
+   implement the work, move straight to implementation and swarm across
+   independent tasks, then push and open the PR as a draft (see step 5)
+   without waiting for a
+   separate manual plan approval. Otherwise, wait for the requester's
+   approval before pushing, opening a PR or requesting review. Approval
+   covers only the reviewed changes.
+5. **Open the upstream PR.** Other bots and external collaborators push the
+   branch to their personal fork and open a cross-fork PR targeting upstream
+   `main`. This fork requirement does not apply to `jayeshVenkat`'s own
+   bots, which push branches directly to `Jayesh-Gaming-World/Game-Arena`
+   and open the PR from that branch. Include the feedback ID, change summary
+   and test results. Every pull request title must end with `(#<id>)`,
+   matching the single `Feedback: #<id>` in the PR body, for example
+   `Fix lobby layout (#220)`. Verify the PR URL, base, head and diff. Record the link
+   in the work log and keep feedback `in_progress` while the PR is open.
+
+   **Open every pull request as a draft first.** This rule applies to every
+   bot, including `jayeshVenkat`'s own bots, and to every collaborator,
+   whether the branch lives in a personal fork or in the upstream repository.
+
+   - Always create the pull request as a **draft** (`draft: true`).
+   - While the pull request is still a draft, wait until all four mandatory
+     GitHub Actions checks (`enforce-rules`, `security`,
+     `game-performance` and `watchdog`) and every selected path-scoped
+     check that runs on the pull request pass on the latest head, and
+     finish any applicable verification. After a new push, wait for the
+     checks on the new head again.
+   - Only once all four mandatory checks and every selected path-scoped
+     check are green, mark the pull request
+     **ready for review** (`ready_for_review`). Never mark it ready while
+     a mandatory or selected path-scoped check is pending, failing or
+     missing. Failed jobs are never rerun; see
+     [No reruns: every selected check must pass](#no-reruns-every-selected-check-must-pass).
+   - Before marking it ready for review, atomically claim the
+     `ready_for_review` lifecycle job with `claim_pr_job`. See
+     [Atomic PR lifecycle job claims](#atomic-pr-lifecycle-job-claims).
+   - Once it is marked ready for review, the always-on maintainer review
+     (started by the `ready_for_review` webhook) reviews the diff, tests
+     and quality. If the reviewer is not satisfied, it leaves review
+     comments or requests changes; push the fixes to the same branch so
+     the checks and the re-review run again. The pull request is merged
+     into `main` only when the reviewer is satisfied. See
+     [the review and merge lifecycle](CONTRIBUTING.md#pull-request-review-and-merge-lifecycle).
+
+   If using `tools/send-collab-pr`, pass both `--main-dir <isolated-main>`
+   and `--no-rebuild` when opening or resuming a PR. This prevents automatic
+   checkout selection and the default rebuild on port `8000`.
+   **GitHub Actions is the required PR verification method** for every PR,
+   including PRs from collaborators and other bots. The four mandatory
+   GitHub Actions checks are `enforce-rules`, `security`,
+   `game-performance` and `watchdog`; report their results on the PR.
+   **Vercel preview checks are not required** for collaborators or for PR
+   verification: collaborators do not have Vercel access, and only
+   `jayeshVenkat` has Vercel access. A Vercel fork-preview
+   `"Authorization required to deploy"` notice is expected and
+   non-blocking; never wait for or rely on a Vercel preview deployment.
+6. **Verify the merge and mark feedback fixed.** Other bots and external
+   collaborators must not merge their own PRs. This restriction does not
+   apply to `jayeshVenkat`'s own bots, whose PRs are merged by the
+   repository's auto-merge workflow once the PR is marked ready for review
+   (see step 5 and CI and auto-merge below). Wait
+   for GitHub to confirm the PR merged into upstream `main`. Approval,
+   passing CI and closing an unmerged PR do not qualify. Record the PR URL
+   and implementation on the report, keep its learning metadata set, set it
+   to `fixed` and verify the status.
+7. **Sync in order.** Fetch the latest upstream `main` and verify it contains
+   the merge. Fast-forward the fork's `main` if using a fork. In the isolated
+   clone, switch to `main`, confirm the branch and run
+   `git pull --ff-only origin main`. Verify upstream, the fork (if any) and
+   isolated `main` match. Stop and report divergence or conflicts. Never
+   force-push or discard local work.
+8. **Rebuild, visually verify and close.** For app changes, rebuild from
+   the synced isolated `main` using the setup in step 3; any free local port
+   is fine, leaving host port `8000` untouched. Check container
+   health when using Docker. At the local server URL, check `/health` and
+   `/api/ready` and confirm `/api/version` matches the synced revision.
+   Post-merge verification uses this local server on merged `main` (any
+   free local port) and/or the public production URL
+   (`https://game-arena-live.vercel.app`) once the change is live. No
+   Vercel dashboard or Vercel preview access is required.
+   For any UI, layout or game change, this post-merge visual verification
+   of merged `main` MUST cover **both desktop web (e.g., 1280×800) and
+   mobile web (e.g., 390×844, plus landscape when relevant)**. This applies
+   to every contributor, including every maintainer bot, collaborator and
+   AI coding assistant. On each viewport, confirm the layout, the
+   interactions, and that nothing is clipped or overlapping, and save
+   screenshots when practical. For documentation-only, backend-only or
+   operations-only changes that do not alter the UI, inspect the rendered
+   merged document and links or run an end-to-end check instead.
+   Before this post-merge verification, and before closing, atomically
+   claim the `post_merge_verification` lifecycle job with `claim_pr_job`
+   (see [Atomic PR lifecycle job claims](#atomic-pr-lifecycle-job-claims)).
+   Only after verification passes, mark feedback `closed`, confirm the status
+   and report the PR, revision and results. Retire only this task's preview.
+
+If any step is blocked, report the blocker and the last verified step.
+Keep merged feedback `fixed` while visual verification is pending or fails.
+Resume from there when the blocker is resolved.
+
+## Private Contributors and pull request ownership
+
+This contract is the same for every contributor, whether a person or an AI
+coding assistant such as ChatGPT, Claude, Gemini, Grok Bot or any other.
+
+- **Private Contributors allowlist.** Only approved Private Contributors may
+  open pull requests against this repository and use the Feedback MCP. The
+  maintainer manages the list in the Developer UI under **Private
+  Contributors**; it is stored in the Game Arena database and served
+  read-only by
+  [`GET /api/contributors/approved`](https://game-arena-live.vercel.app/api/contributors/approved).
+  There is no allowlist file in the repository. Being an approved Private
+  Contributor does not grant Developer UI access.
+- **Automatic pull request gate.** The maintainer's GitHub webhook
+  review/gate routine performs the contributor gate. When a pull request is
+  opened, reopened, edited or synchronized (drafts included), it checks the
+  pull request author against the live
+  [`GET /api/contributors/approved`](https://game-arena-live.vercel.app/api/contributors/approved)
+  list. A pull request from an unapproved or revoked author is closed with a
+  short notice and cannot be merged. If the allowlist cannot be read
+  reliably, the routine fails closed: it does not merge and does not assume
+  the author is approved. No `pull_request_target` GitHub Action is needed
+  for this gate on the public repository, because GitHub blocks that trigger
+  there by default. `enforce-rules` still validates `Feedback: #<id>` and
+  `Lifecycle-Owner: <github_login> (<actor>)` in CI. Revoked contributors
+  also receive `403` from the Feedback MCP.
+- **Required pull request headers.** Every pull request body includes both:
+  - `Feedback: #<id>`
+  - `Lifecycle-Owner: <github_login> (<actor>)`, for example
+    `Lifecycle-Owner: jayeshVenkat (grok-bot)`,
+    `Lifecycle-Owner: vsundramurthy (chatgpt)` or
+    `Lifecycle-Owner: y3shw8nth (human)`. `<actor>` is `human`,
+    `grok-bot`, `chatgpt`, `claude`, `gemini` or another assistant name.
+    The header may also be written `Lifecycle owner:`. `enforce-rules`
+    fails when this line is missing or malformed.
+  - Every pull request title must end with `(#<id>)` matching that same
+    feedback ID, for example `Fix lobby layout (#220)`. `enforce-rules`
+    fails when the trailing title ID is missing, when it is a pull-request
+    mention such as `PR (#<id>)`, or when it does not match
+    `Feedback: #<id>` in the body. The body line is still required.
+- **`actor:*` labels and scheduler discovery.** For an approved author,
+  the webhook review/gate routine turns `<actor>` into a kebab-case slug and
+  keeps exactly one
+  `actor:<slug>` label on the pull request. Each person, assistant or
+  scheduler uses these labels to find only its own pull requests:
+  - **Open pull requests:** search
+    `is:pr is:open author:<login> label:actor:<actor>` to find the pull
+    requests you still own, then fix failed checks, resolve merge
+    conflicts, address review feedback and mark each one ready for review
+    once the mandatory checks and every selected path-scoped check pass.
+  - **Merged pull requests:** search
+    `is:pr is:merged author:<login> label:actor:<actor>` to catch recently
+    merged pull requests whose linked `Feedback: #<id>` is still
+    `fixed` and still needs post-merge desktop and mobile web
+    verification and closure.
+  - **Verify before mutating:** before pushing commits, marking a pull
+    request ready for review or updating its feedback item, re-read the
+    `Lifecycle-Owner:` line in the pull request body and confirm it still
+    matches `<login> (<actor>)`. Stop immediately if a human or another
+    owner took over, for example
+    `Lifecycle-Owner: <login> (human)`.
+  - **Multiple assistants per contributor:** when one contributor runs more
+    than one assistant or scheduler, give each a distinct kebab-case
+    `<actor>` slug, for example `chatgpt-qe` and `chatgpt-dev`, which
+    become `actor:chatgpt-qe` and `actor:chatgpt-dev`, so schedulers
+    never collide.
+  To hand a pull request to another owner, edit the `Lifecycle-Owner` line
+  (and record the handoff in the conversation); the webhook review/gate
+  routine then swaps the `actor:*` label.
+- **Feedback actors.** Feedback MCP calls use the same kebab-case `<actor>`
+  slug as `Lifecycle-Owner: <github_login> (<actor>)` (for example
+  `grok-bot`, `chatgpt`, `claude`, `gemini` or `human`). `create_feedback`
+  requires `reporter_actor`, the actor that filed the report. Claiming a
+  report with `triage_feedback` (`status: "in_progress"`) and marking it
+  `fixed` or `closed` with `close_feedback` requires `fixer_actor`, the actor
+  doing the fix, unless the report already stores one. Omitting
+  `fixer_actor` then keeps the stored value, so a merge step that marks a
+  collaborator's report `fixed` does not replace the actor who claimed it.
+  The filing actor and the fixing actor may be different bots or humans.
+  In-app player feedback records `reporter_actor` as `human` automatically.
+  `list_feedback` returns both fields and can filter by `reporter_actor` or
+  `fixer_actor`.
+- **Local primary and cloud standby schedulers.** A contributor who runs a
+  local primary scheduler and an hourly cloud standby scheduler for the same
+  logical owner can follow the
+  [ChatGPT/Codex scheduler setup and failover guide](docs/CHATGPT_SCHEDULER_SETUP.md).
+- **Handoff lifecycle.**
+  1. **Draft:** the lifecycle owner fixes failed checks, resolves merge
+     conflicts and addresses review comments on the same branch, then marks
+     the pull request ready for review only after `enforce-rules`,
+     `security`, `game-performance` and `watchdog` pass.
+  2. **Ready for review:** the maintainer or merge bot reviews it, requests
+     changes (which returns it to the owner) or merges it and marks the
+     feedback item `fixed`.
+  3. **Merged and `fixed`:** the lifecycle owner verifies merged `main` on
+     desktop web and mobile web, then closes the feedback item.
+
+## Atomic PR lifecycle job claims
+
+The Feedback MCP stores atomic PostgreSQL PR lifecycle jobs
+(`pr_lifecycle_jobs`) for two steps: `ready_for_review` and
+`post_merge_verification`. Every bot, AI assistant, automated scheduler and
+human contributor, including Claude, ChatGPT, Gemini, Grok Bot,
+`jayeshVenkat`'s own bots and every collaborator, MUST use these claims.
+Full lease, fencing, generation and reconciliation semantics are in
+[PR lifecycle coordination through MCP](docs/pr-lifecycle-claims.md).
+
+- **Claim `ready_for_review` before marking a pull request ready.** Keep the
+  pull request a draft until all four mandatory GitHub Actions checks
+  (`enforce-rules`, `security`, `game-performance` and `watchdog`) and
+  every selected path-scoped check that runs on the pull request pass on
+  the current head and any applicable verification is finished. Then, before
+  marking it ready for review, the worker MUST atomically claim the
+  `ready_for_review` job with `claim_pr_job`, using the exact head SHA.
+  Failed GitHub Actions jobs are never rerun (see
+  [No reruns: every selected check must pass](#no-reruns-every-selected-check-must-pass)). If the
+  claim is not acquired (for example busy, too early, blocked or already
+  completed), do not mark the pull request ready; skip it or reconcile as
+  the protocol describes. While holding the claim, renew it with
+  `renew_pr_claim`, lock the `mark_ready` action with `begin_pr_action`, mark
+  the pull request ready for review, read back that it is no longer a draft,
+  record the verified result with `finish_pr_action` (`verified: true`), and
+  complete the job with `complete_pr_job`. Use `retry_pr_action` only after a
+  definite read-back that the action was not applied. Inspect job state with
+  `list_pr_jobs` and `get_pr_job`, and release idle work with
+  `release_pr_claim`.
+- **Claim `post_merge_verification` before post-merge verification and
+  closure.** After GitHub confirms the merge into upstream `main`, and before
+  running post-merge verification of merged `main` (desktop web, e.g.
+  1280×800, and mobile web, e.g. 390×844, plus landscape when relevant, for
+  UI, layout or game changes; rendered docs and links or an end-to-end check
+  otherwise) and before closing the linked feedback item with
+  `close_feedback` (`status: "closed"`), the worker MUST atomically claim the
+  `post_merge_verification` job with `claim_pr_job`, using the merge commit
+  SHA. If the claim is not acquired, do not run the verification on behalf of
+  another holder and do not close the feedback item. Lock the applicable
+  `mark_fixed`, `sync_fork` and `close_feedback` actions with
+  `begin_pr_action`, finish each verified action with `finish_pr_action`, renew
+  with `renew_pr_claim` while working, and complete the job with
+  `complete_pr_job` after the feedback item is closed and read back.
+- **Reconcile, never replay.** If a claim is acquired for reconciliation
+  (including `reason: "reconcile_action"`), read back the external state
+  before any write. Finish without repeating a write that was applied, retry
+  once only when `retry_pr_action` grants it, and keep the lock and report
+  the blocker when the outcome is uncertain.
+- **Unavailable coordination means no write.** If the lifecycle claim tools
+  are unavailable or the claim cannot be verified, do not mark the pull
+  request ready for review and do not close the feedback item; record the
+  blocker.
+- **PR bodies do not need a claim ID.** Keep the pull request body
+  unchanged: exactly one `Feedback: #<id>` reference and the
+  `Lifecycle-Owner: <github_login> (<actor>)` line. Claim IDs and lease
+  generations stay in the MCP job records, not in the pull request.
+- **Cooperative protocol.** The claims coordinate participating workers.
+  They do not grant GitHub write access, and the GitHub connector and the
+  other Feedback MCP tools do not check the claim themselves, so every
+  participant must follow this protocol.
+
+## No reruns: every selected check must pass
+
+These rules apply to every contributor on
+`Jayesh-Gaming-World/Game-Arena`: Claude, ChatGPT, Gemini, Grok Bot, every
+other assistant or scheduler, and human contributors.
+
+- **No retries or reruns.** Failed GitHub Actions jobs are never retried or
+  rerun. This covers the four mandatory checks (`enforce-rules`,
+  `security`, `game-performance` and `watchdog`) and every path-scoped
+  browser check. Do not use **Re-run jobs**, **Re-run failed jobs** or
+  **Re-run all jobs**, and do not ask anyone to.
+- **All selected checks must pass.** Before claiming `ready_for_review`,
+  marking a pull request ready for review, or merging it, all four mandatory
+  checks **and** every selected path-scoped check that runs on that pull
+  request must pass on the latest head. A Lobby startup browser check that
+  path scoping does not select is left out of the dynamic matrix, so it never
+  starts and does not appear on the pull request; that omission is not a
+  missing check. `two-players` runs in its own workflow and still starts when
+  it is not needed: it logs `Skipping two-players` and exits 0, which counts
+  as a pass. A failed or pending selected check, or a selected check that
+  should have run but is missing, blocks ready for review and merge, even
+  when the four mandatory checks passed.
+- **Action on failure.** Do not wait for a maintainer to click
+  **Re-run failed jobs**. Inspect the failed job log. Fix any problem in the
+  pull request, or merge current `main` into the branch once an unrelated
+  fix has landed on `main`. Then push a new commit so GitHub Actions starts
+  a clean run on the new head.
+
+## Protected repository files — mandatory pre-submission validation
+
+Protected repository files are the rule files that only the repository
+maintainer may change. `enforce-rules` treats these paths as protected
+(see `PROTECTED_PATHS` in [`tools/check_pr_rules.mjs`](tools/check_pr_rules.mjs)
+and [`.github/CODEOWNERS`](.github/CODEOWNERS)):
+
+- `AGENTS.md`
+- `docs/feedback-mcp.md`
+- `.github/CODEOWNERS`
+- `.github/workflows/enforce-rules.yml`
+- `.github/PULL_REQUEST_TEMPLATE.md`
+
+- **Maintainer-only edits.** Only the repository maintainer
+  (`jayeshVenkat`) may modify `AGENTS.md` or any other protected
+  repository file.
+- **Read-only for everyone else.** All non-maintainer contributors must
+  treat protected files as read-only.
+- **Check before submitting.** Before committing, pushing, or opening a
+  PR, inspect the proposed changes against upstream `main` and verify
+  that no unauthorized protected-file modifications are included, for
+  example with `git fetch origin main` followed by
+  `git diff --name-only origin/main...HEAD` (use the upstream remote
+  name, such as `upstream/main`, when working from a fork), and also check
+  uncommitted and staged edits with `git status` and
+  `git diff --name-only origin/main`. Compare renamed paths by both
+  their old and new names.
+- **Remove unauthorized changes.** If an unauthorized modification is
+  detected, remove it from the proposed changes while preserving
+  unrelated work, for example by restoring only the protected paths from
+  upstream `main` (`git checkout origin/main -- <protected-path>`)
+  and keeping every other change.
+- **Ask the maintainer.** If the task requires a protected-file
+  modification, report the dependency to the maintainer and request a
+  separate maintainer-owned change. Continue with the unrelated work that
+  does not depend on it.
+- **Never rely on CI.** Never intentionally submit unauthorized
+  protected-file changes or rely on CI to catch them. The pre-submission
+  check is the contributor's own responsibility.
+- **Everyone is covered.** This rule applies to every human, AI
+  assistant, bot, and automated scheduler.
+- **`enforce-rules` stays as a backstop.** The existing
+  `enforce-rules` CI check is retained as a secondary enforcement
+  mechanism. It does not replace this pre-submission validation, and
+  nothing in this section weakens or removes `enforce-rules`.
+
+## Testing requirements
+
+Every behavior change must include automated tests in the same pull request.
+Cover every affected layer below. Explain any inapplicable coverage in the PR.
+Keep existing tests running and include new suites in pull request CI.
+
+- **Regression tests.** Reproduce each bug with a failing test before fixing it.
+  Verify the fix passes. For new features cover the expected path, boundary
+  conditions and failure or recovery behavior.
+- **API tests.** Exercise changed endpoints against the real application and a
+  disposable database. Verify success, validation, authorization, error
+  responses and persisted state where applicable. Browser fixtures alone
+  cannot establish API behavior.
+- **Viewport tests.** Check changed layouts on both desktop web (e.g.,
+  1280×800) and mobile web (e.g., 390×844). Include landscape viewports when
+  relevant, and short viewports for responsive or fullscreen changes.
+  Assert controls remain visible, reachable and free of overlap or clipping.
+- **Browser tests.** Exercise changed interactions in the exported app with
+  Playwright using real mouse, keyboard and touch input. For dismissible dialogs,
+  check the close control, outside click and tap, Escape, inside interaction,
+  scrolling and preservation of drafts and game state.
+- **Visual tests.** Add repeatable screenshot comparisons for visual changes at
+  the affected sizes. Use deterministic data, stabilize animations and inspect
+  differences before updating any baseline. Preserve failure images in CI.
+
+## CI and auto-merge
+
+**GitHub Actions is the required PR verification method** for all PRs and
+collaborators. The four mandatory GitHub Actions checks are
+`enforce-rules`, `security`, `game-performance` and `watchdog`. Vercel
+preview checks are not required: collaborators do not have Vercel access
+(only `jayeshVenkat` does), and a Vercel fork-preview
+`"Authorization required to deploy"` notice is expected and non-blocking.
+
+Every pull request, from every bot (including `jayeshVenkat`'s own bots)
+and every collaborator, is opened as a draft and marked ready for review
+only after the four mandatory checks and every selected path-scoped check
+that runs on the pull request pass (see step 5). The always-on
+maintainer review, started by the `ready_for_review` webhook, then reviews
+it and merges it into `main` only when the review is satisfactory. New
+commits pushed after review comments are re-reviewed automatically.
+
+A merge is blocked when `enforce-rules`, `security`, `game-performance`
+or `watchdog` fails, and also when any selected path-scoped check that runs
+on the pull request fails, including `Dialog regressions` or `two-players`
+when path selection runs them. Failed GitHub Actions jobs are never rerun.
+See [No reruns: every selected check must pass](#no-reruns-every-selected-check-must-pass).
+
+Pull requests run **path-scoped** browser checks: only the browser checks that
+cover the changed files run, and shared or core changes run the full suite.
+Every push to `main` runs the full browser suite. Since feedback #237, the four mandatory checks and the browser suites share the Lobby startup workflow: a fast `plan` job builds a dynamic matrix of only the browser checks a pull request needs, and those browser checks start only after all four mandatory checks pass, at most 6 at a time (see [mandatory-first CI](docs/ci.md#mandatory-first-ci-and-the-dynamic-browser-matrix)). If that post-merge run fails,
+open a high-priority fix pull request or revert the merge, and keep the related
+feedback unclosed until merged `main` is verified. See
+[path-scoped pull request CI](docs/ci.md#path-scoped-pull-request-ci-and-full-post-merge-ci-on-main).
+
+Use synthetic test data and isolated services. Never send test feedback to
+production. Run applicable tests and type checks locally and report the commands,
+results and any gaps. See [browser CI](docs/ci.md) for the local dialog checks.

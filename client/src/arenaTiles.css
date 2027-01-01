@@ -4,6 +4,9 @@
 
 /* Arena night backdrop behind the game pages. */
 #game-screen {
+  /* Size the play surface and the fixed frame from the same remaining space. */
+  --viewport-height: 100vh;
+  --game-height: calc(var(--viewport-height) - var(--match-bars, 0px));
   background: radial-gradient(ellipse 900px 520px at 50% -8%, #2b3a6b 0%, #141b33 45%, #080b16 100%) !important;
 }
 
@@ -14,7 +17,8 @@
 /* Maximized game: the frame covers the window and keeps the play view's shape. */
 [id^="game-max-"] {
   position: fixed !important;
-  inset: 0;
+  inset: var(--match-bars, 0px) 0 0;
+  height: var(--game-height);
   z-index: 1000 !important;
   display: flex !important;
   overflow: auto;
@@ -28,17 +32,58 @@
   flex: 0 0 auto;
 }
 
-/* The reserved height is the room the controls under the play view need. */
+/* The court sets the row height. Start and the shot controls share its bottom edge. */
+:is(#game-frame-basketball, #game-max-basketball) > #game-body {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr);
+  container-type: inline-size;
+}
+:is(#game-frame-basketball, #game-max-basketball) > #game-body > :first-child,
+:is(#hoops-controls, #hoops-start) {
+  grid-area: 1 / 1;
+}
+:is(#hoops-controls, #hoops-start) {
+  z-index: 3;
+  place-self: end center;
+  width: min(74%, 400px);
+  margin-bottom: clamp(6px, 1.4cqw, 18px);
+}
+#hoops-controls {
+  pointer-events: none;
+}
+#hoops-start, #hoops-controls [role="button"] {
+  pointer-events: auto;
+  min-height: clamp(44px, 7cqw, 56px) !important;
+  box-shadow: 0 3px 10px #0008;
+}
+#hoops-controls > [role="button"] {
+  width: clamp(44px, 9cqw, 56px) !important;
+}
+@container (max-width: 440px) {
+  #hoops-controls { gap: 4px !important; }
+  #hoops-controls [role="button"] > div { font-size: 15px !important; }
+}
 #game-max-basketball > #game-body {
-  width: min(calc(100vw - 24px), calc((100vh - 134px) * 960 / 540));
+  width: min(100%, calc((var(--game-height) - 24px) * 16 / 9));
+}
+#game-max-basketball #arena-panel {
+  position: absolute !important;
+  inset: 0;
+  margin: auto;
+  height: fit-content;
+  z-index: 4;
+  width: min(94%, 460px);
+  max-height: 90%;
+  overflow-y: auto;
+  min-height: 0;
 }
 
 #game-max-bullseye > #game-body {
-  width: min(calc(100vw - 24px), calc((100vh - 156px) * 940 / 560));
+  width: min(calc(100vw - 24px), calc((var(--game-height) - 156px) * 940 / 560));
 }
 
 #game-max-turbo > #game-body {
-  width: min(calc(100vw - 24px), calc((100vh - 64px) * 940 / 580));
+  width: min(calc(100vw - 24px), calc((var(--game-height) - 64px) * 940 / 580));
 }
 
 #game-max-turbo #turbo-stage {
@@ -46,7 +91,7 @@
 }
 
 #game-max-galaxy > #game-body {
-  width: min(calc(100vw - 24px), calc((100vh - 64px) * 940 / 580));
+  width: min(calc(100vw - 24px), calc((var(--game-height) - 64px) * 940 / 580));
 }
 
 #game-max-galaxy #galaxy-stage {
@@ -57,7 +102,7 @@
    all the height the top bar, scorecard and controls leave, and those stay visible below it. */
 #game-max-cricket > #game-body {
   width: calc(100vw - 24px);
-  height: calc(100vh - 24px);
+  height: calc(var(--game-height) - 24px);
   margin: 0;
 }
 
@@ -141,16 +186,16 @@
 }
 
 #game-max-bowling #bowling-stage {
-  height: max(200px, calc(100vh - 500px)) !important;
+  height: max(200px, calc(var(--game-height) - 500px)) !important;
 }
 
-@media (min-width: 900px) {
+@media (min-width: 900px) and (min-height: 501px) {
   #game-max-bowling > #game-body {
     width: min(calc(100vw - 24px), 1500px);
   }
 
   #game-max-bowling #bowling-stage {
-    height: max(220px, calc(100vh - 290px)) !important;
+    height: max(220px, calc(var(--game-height) - 290px)) !important;
   }
 
   /* Two players: the score sheets sit side by side. */
@@ -171,7 +216,6 @@
   }
 
   #game-max-bowling #bowling-gameover,
-  #game-max-bowling #bowling-cameras,
   #game-max-bowling #bowling-newgame {
     grid-column: 1 / -1;
   }
@@ -198,7 +242,7 @@ body *:has([id^="game-max-"]) {
 
 /* Penalty Kings: power meter and Shoot button sit on the stage, so they come along. */
 #game-max-penalty > #game-body {
-  width: min(calc(100vw - 24px), calc((100vh - 64px) * 940 / 580));
+  width: min(calc(100vw - 24px), calc((var(--game-height) - 64px) * 940 / 580));
 }
 
 #game-max-penalty #penalty-stage {
@@ -208,7 +252,7 @@ body *:has([id^="game-max-"]) {
 /* Hyper Puck: maximized, the stage takes all the height the top bar leaves. */
 #game-max-hyperpuck > #game-body {
   width: calc(100vw - 24px);
-  height: calc(100vh - 24px);
+  height: calc(var(--game-height) - 24px);
   margin: 0;
 }
 
@@ -257,6 +301,16 @@ body *:has([id^="game-max-"]) {
   cursor: default !important;
 }
 
+/* Hyper Puck V2 sizes its own table; maximized it uses the whole window. */
+#game-max-hyperpuckv2 > #game-body {
+  width: calc(100vw - 24px);
+  margin: 0 auto;
+}
+
+#hyperpuck2-play[data-steering="true"] #hyperpuck2-canvas {
+  cursor: none;
+}
+
 /* ======================================================================
    Game Arena visual polish: home backdrop, cards, chrome, mini buttons, modals.
    ====================================================================== */
@@ -271,7 +325,9 @@ body *:has([id^="game-max-"]) {
 [aria-label="Turn lobby music on"],
 [aria-label="Turn lobby music off"],
 #arena-feedback-send,
+#arena-developer,
 #arena-modal [role="button"],
+#arena-ac-dialog [role="button"],
 #arena-panel [role="button"],
 #arena-board [role="button"],
 #settings-close,
@@ -353,12 +409,14 @@ body *:has([id^="game-max-"]) {
 /* Hover, press and keyboard focus for every mini button */
 @media (hover: hover) {
   #arena-signin:hover,
+  #arena-wallet:hover,
   #arena-screen #settings-button:hover,
   #arena-nav [role="button"]:hover,
   #cricket-topbar [role="button"]:hover,
   [aria-label="Turn lobby music on"]:hover,
   [aria-label="Turn lobby music off"]:hover,
   #arena-modal [role="button"]:hover,
+  #arena-ac-dialog [role="button"]:hover,
   #arena-panel [role="button"]:hover,
   #arena-board [role="button"]:hover {
     filter: brightness(1.14);
@@ -382,12 +440,15 @@ body *:has([id^="game-max-"]) {
 }
 
 #arena-signin:active,
+#arena-wallet:active,
 #settings-button:active,
 #arena-nav [role="button"]:active,
 #cricket-topbar [role="button"]:active,
 #maximize-button:active,
 #arena-feedback-send:active,
+#arena-developer:active,
 #arena-modal [role="button"]:active,
+#arena-ac-dialog [role="button"]:active,
 #arena-panel [role="button"]:active,
 #arena-board [role="button"]:active,
 #settings-name-save:active {
@@ -401,11 +462,18 @@ body *:has([id^="game-max-"]) {
 #cricket-topbar [role="button"]:focus-visible,
 #maximize-button:focus-visible,
 #arena-feedback-send:focus-visible,
+#arena-developer:focus-visible,
 #arena-modal [role="button"]:focus-visible,
 #arena-panel [role="button"]:focus-visible,
 #arena-board [role="button"]:focus-visible,
 #settings-close:focus-visible,
 #settings-name-save:focus-visible,
+#arena-wallet:focus-visible,
+#arena-ac-dialog [role="button"]:focus-visible {
+  outline: 3px solid #ffe2a8 !important;
+  outline-offset: 2px;
+}
+
 /* Game page title: warm gold with depth */
 #arena-game-title {
   background-image: linear-gradient(180deg, #fff3d0 0%, #ffd98a 45%, #f0a94a 100%);
@@ -415,35 +483,10 @@ body *:has([id^="game-max-"]) {
   filter: drop-shadow(0 2px 0 rgba(50, 20, 4, 0.7)) drop-shadow(0 0 16px rgba(232, 119, 46, 0.45));
 }
 
-/* Keep the game title clear of the Music toggle and wallet badge on phones. */
-@media (max-width: 640px) {
-  #arena-topbar,
-  #cricket-topbar,
-  #hyperpuck-topbar {
-    padding-top: 40px;
-  }
-
-  #game-max-cricket #cricket-topbar,
-  #game-max-hyperpuck #hyperpuck-topbar {
-    padding-top: 0;
-  }
-
-  /* The top padding already clears the wallet, so long titles can use the full width. */
-  #arena-game-title {
-    padding-right: 0 !important;
-  }
-}
-
-/* ---- Home feedback bar ---- */
-#arena-feedback-bar {
-  background-image:
-    linear-gradient(180deg, rgba(255, 226, 170, 0.08) 0%, rgba(255, 226, 170, 0) 50%),
-    linear-gradient(180deg, rgba(52, 31, 18, 0.94) 0%, rgba(22, 13, 10, 0.95) 100%) !important;
-  box-shadow:
-    inset 0 0 0 1px rgba(255, 236, 190, 0.28),
-    inset 0 1px 0 rgba(255, 240, 200, 0.25),
-    0 10px 24px rgba(6, 2, 0, 0.55) !important;
-  backdrop-filter: blur(6px);
+@media (max-width: 640px), (max-height: 500px) {
+  #game-scroll > :first-child { padding-top: max(4px, env(safe-area-inset-top)) !important; }
+  #arena-nav { flex-wrap: nowrap !important; }
+  #arena-nav [role="button"] { padding-inline: 4px !important; }
 }
 
 #arena-feedback-send {
@@ -461,8 +504,25 @@ body *:has([id^="game-max-"]) {
   }
 }
 
+/* Developer: the wood-and-gold sibling of the feedback button. */
+#arena-developer {
+  background-image: linear-gradient(180deg, #4a3019 0%, #33200f 52%, #26170a 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 232, 180, 0.32),
+    inset 0 -2px 0 rgba(0, 0, 0, 0.32),
+    0 3px 8px rgba(0, 0, 0, 0.4);
+}
+
+@media (hover: hover) {
+  #arena-developer:hover {
+    filter: brightness(1.14);
+    transform: translateY(-1px);
+  }
+}
+
 /* ---- Modals, panels and the leaderboard: wood, gold and glass ---- */
 #arena-modal,
+#arena-ac-dialog,
 #arena-panel,
 #arena-board {
   background-color: #1f130c !important;
@@ -486,6 +546,7 @@ body *:has([id^="game-max-"]) {
 
 /* Secondary buttons inside panels */
 #arena-modal [role="button"],
+#arena-ac-dialog [role="button"],
 #arena-panel [role="button"],
 #arena-board [role="button"] {
   background-image: linear-gradient(180deg, #4a3019 0%, #33200f 52%, #26170a 100%);
@@ -573,6 +634,7 @@ body *:has([id^="game-max-"]) {
 
 @media (prefers-reduced-motion: reduce) {
   #arena-signin,
+  #arena-wallet,
   #settings-button,
   #arena-nav [role="button"],
   #maximize-button {
@@ -724,6 +786,23 @@ canvas {
 
 /* ---- Title ---- */
 #arena-title { isolation: isolate; }
+
+[id^="arena-opponent-status-shimmer-"] {
+  pointer-events: none;
+  transform: translateX(-100%);
+  background: linear-gradient(107deg, transparent 22%, rgba(234, 255, 170, 0.18) 48%, transparent 76%);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-graphics-quality="low"]) [id^="arena-opponent-status-shimmer-"] {
+    animation: arena-opponent-status-sweep 650ms ease-out 2;
+  }
+}
+
+@keyframes arena-opponent-status-sweep {
+  to { transform: translateX(100%); }
+}
+
 #arena-title::before {
   content: "";
   position: absolute;
@@ -755,6 +834,7 @@ canvas {
 #arena-tile-strike-zone { --tile-accent: #e677ff; --tile-glow: rgba(215, 90, 255, 0.58); }
 #arena-tile-cricket-smash { --tile-accent: #58b8ff; --tile-glow: rgba(60, 160, 255, 0.60); }
 #arena-tile-hyper-puck { --tile-accent: #3fe6ff; --tile-glow: rgba(40, 220, 255, 0.60); }
+#arena-tile-hyper-puck-v2 { --tile-accent: #8dbcf2; --tile-glow: rgba(141, 188, 242, 0.55); }
 
 /* Glass rim: a specular top edge falling into the game's accent colour. */
 [id^="arena-tile-"]::after {
@@ -858,15 +938,6 @@ canvas {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 6px 16px rgba(0, 0, 0, 0.45), 0 0 18px rgba(255, 196, 110, 0.12) !important;
 }
 
-/* ---- Feedback bar ---- */
-#arena-screen #arena-feedback-bar {
-  background: linear-gradient(180deg, rgba(40, 50, 94, 0.66) 0%, rgba(10, 14, 36, 0.82) 100%) !important;
-  -webkit-backdrop-filter: blur(16px) saturate(1.4);
-  backdrop-filter: blur(16px) saturate(1.4);
-  border: 1px solid rgba(255, 214, 140, 0.55) !important;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20), 0 14px 30px rgba(2, 4, 16, 0.55) !important;
-}
-
 @media (prefers-reduced-motion: reduce) {
   #arena-vignette::before,
   #arena-vignette::after,
@@ -878,4 +949,449 @@ canvas {
   [id^="arena-tile-"]:hover [data-part="art"],
   [id^="arena-tile-"]:focus-visible { transform: none; }
   [id^="arena-tile-"]::before { display: none; }
+}
+
+/* ======================================================================
+   Low Quality (Data Saver): a flat lobby. No artwork, snow, aurora or shine.
+   ====================================================================== */
+html[data-graphics-quality="low"] #arena-screen {
+  background: linear-gradient(180deg, #121a33 0%, #080b16 100%) !important;
+}
+html[data-graphics-quality="low"] [id^="arena-tile-"],
+html[data-graphics-quality="low"] [id^="arena-tile-"]:hover,
+html[data-graphics-quality="low"] [id^="arena-tile-"]:focus-visible,
+html[data-graphics-quality="low"] [id^="arena-tile-"]:active {
+  transform: none;
+}
+html[data-graphics-quality="low"] [id^="arena-tile-"]::before,
+html[data-graphics-quality="low"] [id^="arena-tile-"]::after,
+html[data-graphics-quality="low"] #arena-title::before {
+  display: none;
+}
+html[data-graphics-quality="low"] #arena-screen #arena-player-badge,
+html[data-graphics-quality="low"] #arena-screen #arena-wallet,
+html[data-graphics-quality="low"] #arena-screen #arena-signin,
+html[data-graphics-quality="low"] #arena-screen #settings-button {
+  background: #161d38 !important;
+}
+
+/* ---- Arena Currency (AC) tab: clickable like Sign in, with a small info cue ---- */
+#arena-wallet {
+  cursor: pointer;
+  transition: transform 140ms ease-out, box-shadow 140ms ease-out, filter 140ms ease-out, border-color 140ms ease-out;
+}
+#arena-wallet-info {
+  transition: background-color 140ms ease-out, border-color 140ms ease-out;
+}
+@media (hover: hover) {
+  #arena-wallet:hover #arena-wallet-info {
+    background-color: rgba(255, 210, 122, 0.32) !important;
+    border-color: #ffe9b8 !important;
+  }
+}
+#arena-wallet[aria-expanded="true"] {
+  border-color: #ffe2a8 !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 240, 200, 0.5),
+    0 5px 12px rgba(0, 0, 0, 0.5),
+    0 0 16px rgba(255, 196, 100, 0.32) !important;
+}
+
+/* Arena Currency dialog: same warm card language as the Sign in dialog. */
+#arena-ac-backdrop {
+  background-color: rgba(6, 8, 22, 0.72) !important;
+}
+#arena-ac-dialog {
+  background-color: #17110f !important;
+  background-image:
+    radial-gradient(120% 80% at 50% 0%, rgba(255, 190, 100, 0.14) 0%, rgba(255, 190, 100, 0) 60%),
+    linear-gradient(180deg, #2a1c14 0%, #1b120d 55%, #140d0a 100%) !important;
+  border: 1px solid rgba(255, 214, 140, 0.62) !important;
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 236, 190, 0.12),
+    inset 0 1px 0 rgba(255, 240, 200, 0.28),
+    0 26px 64px rgba(0, 0, 0, 0.68),
+    0 0 44px rgba(255, 170, 70, 0.10) !important;
+}
+#arena-ac-balance {
+  background-image: linear-gradient(180deg, rgba(92, 56, 26, 0.62) 0%, rgba(36, 20, 10, 0.72) 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 236, 190, 0.22), 0 0 18px rgba(255, 190, 90, 0.10);
+}
+#arena-ac-dialog #arena-modal-close {
+  background-image: linear-gradient(180deg, #4a3019 0%, #33200f 52%, #26170a 100%) !important;
+  border-color: rgba(240, 195, 106, 0.72) !important;
+}
+
+/* Low Quality (Data Saver): flat fills, no glow. */
+html[data-graphics-quality="low"] #arena-ac-backdrop {
+  background-color: rgba(6, 8, 22, 0.86) !important;
+}
+html[data-graphics-quality="low"] #arena-ac-dialog {
+  background-image: none !important;
+  background-color: #161d38 !important;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.6) !important;
+}
+html[data-graphics-quality="low"] #arena-ac-balance {
+  background-image: none;
+  background-color: #1d2547;
+  box-shadow: none;
+}
+html[data-graphics-quality="low"] #arena-wallet,
+html[data-graphics-quality="low"] #arena-wallet-info {
+  transition: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #arena-wallet,
+  #arena-wallet-info {
+    transition: none !important;
+  }
+}
+
+@media (max-width: 420px) {
+  #arena-ac-dialog {
+    padding: 18px !important;
+  }
+}
+
+/* Only widen active desktop games. A hidden game can stay mounted behind
+   its leaderboard, which has no game title. Club setup and countdown share
+   #club-base with play but mount no frame. Keep fullscreen separate. */
+@media (min-width: 981px) and (min-height: 501px) {
+  #game-scroll:has(#arena-game-title):has([id^="game-frame-"], #club-base):not(:has(#game-max-club)) {
+    /* The centered title fits between the corner badges. */
+    margin-top: 0 !important;
+  }
+  #game-scroll:has(#arena-game-title):has([id^="game-frame-"], #club-base):not(:has(#game-max-club)) > :first-child {
+    max-width: 100% !important;
+    padding: 12px 20px !important;
+    gap: 10px !important;
+  }
+  #game-scroll:has([id^="game-frame-"], #club-base):not(:has(#game-max-club)) #arena-game-title {
+    text-align: center;
+    padding-right: 0 !important;
+    line-height: 40px;
+  }
+  #game-scroll:has([id^="game-frame-"], #club-base):not(:has(#game-max-club)) #arena-nav {
+    justify-content: center;
+  }
+
+  /* Keep the authored aspect ratios. Reserve 132px for page padding,
+     title, navigation and gaps, plus space for each game's instructions. */
+  #game-scroll [id^="game-frame-"] {
+    --stage-space: calc(var(--game-height) - 132px);
+    width: 100%;
+    align-self: center;
+  }
+  #game-frame-basketball {
+    max-width: calc(var(--stage-space) * 16 / 9);
+  }
+  :is(#game-frame-turbo, #game-frame-galaxy) {
+    max-width: calc((var(--stage-space) - 32px) * 940 / 580);
+  }
+  #game-frame-penalty {
+    max-width: calc((var(--stage-space) - 52px) * 940 / 580);
+  }
+  /* Hyper Puck includes its own navigation inside the frame. */
+  #game-frame-hyperpuck #hyperpuck-stage {
+    align-self: center;
+    max-width: calc((var(--stage-space) + 4px) * 16 / 10) !important;
+  }
+
+  /* These 3D stages already reframe their cameras on resize. */
+  #game-frame-bullseye #bullseye-stage { max-height: none !important; }
+  #game-frame-cricket #cricket-ground { height: calc(var(--game-height) * .47) !important; }
+  #game-frame-cricket #cricket-meter { max-width: 760px; align-self: center; }
+}
+
+@media (min-width: 981px) and (min-height: 851px) {
+  #game-frame-bowling #bowling-stage { height: calc(var(--game-height) * .46) !important; }
+}
+
+/* Strike Zone on short, wide desktop windows: put controls beside the lane. */
+@media (min-height: 501px) and (min-width: 1024px) and (max-height: 850px) {
+  #game-frame-bowling > #game-body {
+    display: grid !important;
+    grid-template-columns: minmax(0, 1fr) 330px;
+    grid-template-rows: auto auto;
+    column-gap: 14px;
+    row-gap: 12px;
+    align-items: start;
+  }
+
+  #game-frame-bowling #bowling-board {
+    grid-column: 1 / -1;
+    grid-row: 1;
+  }
+
+  #game-frame-bowling #bowling-stage {
+    grid-column: 1;
+    grid-row: 2;
+    height: clamp(300px, calc(var(--game-height) - 262px), 620px) !important;
+  }
+
+  #game-frame-bowling #bowling-controls {
+    grid-column: 2;
+    grid-row: 2;
+    align-self: stretch;
+    justify-content: center;
+    gap: 12px !important;
+  }
+
+  /* Two players: the score sheets sit side by side so the lane keeps its full height. */
+  #game-frame-bowling #bowling-board:has(> :nth-child(2)) {
+    flex-direction: row !important;
+  }
+
+  #game-frame-bowling #bowling-board:has(> :nth-child(2)) > * {
+    flex: 1;
+    min-width: 0;
+  }
+}
+
+/* Two players on a short desktop window: side-by-side score sheets keep Roll ball on screen. */
+@media (min-height: 501px) and (min-width: 900px) and (max-height: 980px) {
+  #game-frame-bowling #bowling-board:has(> :nth-child(2)) {
+    flex-direction: row !important;
+  }
+
+  #game-frame-bowling #bowling-board:has(> :nth-child(2)) > * {
+    flex: 1;
+    min-width: 0;
+  }
+}
+
+/* Bullseye: fit the play view into the window so the game page never scrolls.
+   On shorter windows the Throw dart button sits below the fold, and bringing it into
+   view (clicking or focusing it) scrolled the page up, which clipped the "Bullseye"
+   title and left the bottoms of its letters as a stray dashed orange line above the
+   Game Arena tab. The stage gives up height instead, so the header stays in place. */
+#game-screen div:has(> #arena-topbar):has(> div #game-frame-bullseye):not(:has(> div[style*="display: none"] #game-frame-bullseye)) {
+  height: 100% !important;
+  min-height: 0 !important;
+}
+#game-screen div:has(> #arena-topbar):has(> div #game-frame-bullseye):not(:has(> div[style*="display: none"] #game-frame-bullseye)) > div:has(#game-frame-bullseye),
+#game-screen div:has(> #arena-topbar):has(> div #game-frame-bullseye):not(:has(> div[style*="display: none"] #game-frame-bullseye)) > div:has(#game-frame-bullseye) > div,
+#game-screen #game-frame-bullseye,
+#game-screen #game-frame-bullseye > #game-body,
+#game-screen #game-frame-bullseye #bullseye-stage-wrap {
+  flex-shrink: 1 !important;
+  min-height: 0 !important;
+}
+#game-screen #game-frame-bullseye #bullseye-stage {
+  flex-shrink: 1 !important;
+  min-height: 0 !important;
+  height: 100% !important;
+}
+
+/* Keep every row reachable when browser chrome or a short screen limits height. */
+#arena-lobby {
+  overflow-y: auto !important;
+  overscroll-behavior-y: contain;
+}
+@supports (height: 100dvh) {
+  #root { height: 100dvh !important; }
+  #game-screen { --viewport-height: 100dvh; }
+  [id^="game-max-"] { overflow-y: auto !important; }
+}
+
+@media (any-pointer: coarse) {
+  #game-body [role="button"], #arena-nav [role="button"], #maximize-button {
+    min-height: 44px;
+    touch-action: manipulation;
+    -webkit-touch-callout: none;
+  }
+  #maximize-button { min-width: 44px; }
+  #hoops-controls [role="button"], #turbo-pads [role="button"], #bullseye-stage canvas {
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #arena-nav { gap: 4px !important; }
+  #arena-nav [role="button"] { padding-inline: 8px !important; }
+  #arena-game-title { font-size: 22px !important; }
+  #game-max-hyperpuck #hyperpuck-topbar { padding-right: 0; }
+  #game-max-hyperpuck #hyperpuck-stage { min-height: 300px; }
+  #game-max-cricket #cricket-over, #cricket-over { gap: 3px !important; }
+  #cricket-over > * { flex-shrink: 1; }
+}
+@media (max-width: 599px) and (orientation: portrait) {
+  /* Preserve the portrait playfield after pressing Maximize. */
+  #game-max-turbo #turbo-stage, #game-max-galaxy #galaxy-stage,
+  #game-max-penalty #penalty-stage { aspect-ratio: 4 / 5 !important; }
+}
+@media (max-width: 420px) {
+  #bullseye-hud { gap: 5px !important; }
+  #bullseye-hud > :first-child, #bullseye-hud > :last-child {
+    min-width: 0 !important;
+    flex-shrink: 1;
+    padding-inline: 7px !important;
+  }
+  #turbo-pads [role="button"] { width: clamp(48px, 16vw, 62px) !important; }
+  #turbo-pads > :last-child [role="button"] > * { font-size: 12px; }
+}
+
+@media (min-width: 641px) and (pointer: fine) and (hover: hover) {
+  #hoops-controls > [role="button"] { display: none !important; }
+}
+
+/* Match the guest badge without enlarging the footer on wide displays. */
+#arena-screen :is(#arena-player-badge, #arena-wallet, #arena-signin, #settings-button) {
+  min-height: 36px;
+  padding-block: 5px !important;
+  justify-content: center;
+}
+#arena-footer { padding-bottom: max(6px, env(safe-area-inset-bottom)); }
+#arena-cookie > :first-child { flex-shrink: 1; }
+
+@media (any-pointer: coarse) {
+  #arena-developer::after, #arena-feedback-send::after, #arena-cookie-link::after { content: ""; position: absolute; inset: -4px 0; }
+  #arena-cookie [role="button"] { min-height: 40px; justify-content: center; }
+  #game-scroll { padding-bottom: env(safe-area-inset-bottom); }
+}
+
+/* Keep the play surface and its controls together on short, wide screens.
+   Secondary control panels can scroll independently. */
+@media (orientation: landscape) and (max-height: 500px) {
+  #game-screen {
+    --play-height: max(176px, calc(var(--game-height) - 72px - env(safe-area-inset-bottom)));
+    --side: clamp(226px, 38vw, 340px);
+  }
+  /* These games leave the navigation outside the maximized frame. */
+  :is(#game-max-turbo, #game-max-galaxy, #game-max-penalty, #game-max-bowling, #game-max-bullseye) {
+    --play-height: calc(var(--game-height) - 24px - env(safe-area-inset-bottom));
+  }
+  :is(#game-max-bowling, #game-max-bullseye) > #game-body {
+    width: 100%;
+  }
+  :is(#game-max-turbo, #game-max-galaxy, #game-max-penalty) > #game-body {
+    width: min(100%, calc(var(--play-height) * 1.85));
+  }
+  #game-scroll > :first-child {
+    padding: 4px max(8px, env(safe-area-inset-right)) 8px max(8px, env(safe-area-inset-left)) !important;
+    gap: 6px !important;
+  }
+  #game-body, #hyperpuck-base, #cricket-base, #club-base, #bowling-controls {
+    gap: 6px !important;
+  }
+  #game-body #turbo-stage, #game-body #galaxy-stage, #game-body #penalty-stage,
+  #game-body #hyperpuck-stage {
+    height: var(--play-height) !important;
+    aspect-ratio: auto !important;
+  }
+  #game-frame-turbo #turbo-stage-wrap, #game-frame-galaxy #galaxy-stage-wrap,
+  #game-frame-penalty #game-body > :first-child, #game-frame-hyperpuck #hyperpuck-stage {
+    width: min(100%, calc(var(--play-height) * 1.85)) !important;
+    align-self: center;
+  }
+  :is(#game-frame-bullseye, #game-max-bullseye) #game-body,
+  :is(#game-frame-bowling, #game-max-bowling) #game-body, #cricket-base:has(#cricket-ground) {
+    display: grid !important;
+    grid-template-columns: minmax(0, 1fr) var(--side);
+    grid-auto-rows: max-content;
+    align-content: center;
+    align-items: center;
+  }
+  #game-frame-basketball #game-body {
+    width: min(100%, calc(var(--play-height) * 16 / 9));
+    align-self: center;
+  }
+  #bullseye-stage-wrap {
+    grid-column: 1;
+    grid-row: 1 / span 3;
+    /* Keep the right gold edge above the adjacent Throw dart button's shadow. */
+    z-index: 1;
+    width: 100%;
+    max-width: calc(var(--play-height) * 1.77);
+    justify-self: center;
+  }
+  :is(#game-frame-bullseye, #game-max-bullseye) #bullseye-stage {
+    aspect-ratio: 940 / 560 !important;
+    max-height: var(--play-height) !important;
+  }
+  #bullseye-hud { flex-wrap: wrap; justify-content: center !important; }
+  #bullseye-hud > :nth-child(2) { order: 1; }
+  :is(#game-frame-bowling, #game-max-bowling) #bowling-stage {
+    grid-column: 1;
+    grid-row: 1;
+    height: var(--play-height) !important;
+  }
+  :is(#game-frame-bowling, #game-max-bowling) #bowling-board { grid-column: 1 / -1; grid-row: 2; }
+  :is(#game-frame-bowling, #game-max-bowling) #bowling-controls, #cricket-actions {
+    grid-column: 2;
+    max-height: var(--play-height);
+    overflow-y: auto !important;
+  }
+  :is(#game-frame-bowling, #game-max-bowling) #bowling-settings { order: -2; }
+  :is(#game-frame-bowling, #game-max-bowling) #bowling-roll { order: -1; }
+  #cricket-base { padding: 4px !important; }
+  #cricket-topbar { grid-column: 1 / -1; }
+  #cricket-base #cricket-ground { grid-column: 1; height: var(--play-height) !important; }
+  #cricket-actions { gap: 4px !important; }
+  #cricket-actions #cricket-panel { gap: 3px !important; padding: 4px !important; }
+  #game-max-cricket #cricket-base:has(#cricket-ground) { height: auto; }
+  #game-max-cricket #cricket-ground { height: var(--play-height) !important; }
+  #game-max-hyperpuck #hyperpuck-stage { min-height: 0; }
+  #game-max-cricket #cricket-base { --play-height: max(140px, calc(var(--game-height) - 88px)); }
+  :is(#game-frame-basketball, #game-frame-turbo, #game-frame-galaxy, #game-frame-penalty, #game-frame-hyperpuck):has(#arena-boosts) {
+    --play-height: max(150px, calc(var(--game-height) - 122px - env(safe-area-inset-bottom)));
+  }
+  :is(#game-max-turbo, #game-max-galaxy, #game-max-penalty):has(#arena-boosts) {
+    --play-height: calc(var(--game-height) - 74px - env(safe-area-inset-bottom));
+  }
+  #arena-boosts { padding: 2px !important; }
+  #arena-boosts [role="button"] { min-height: 38px !important; padding-top: 2px !important; padding-bottom: 2px !important; }
+  /* Beside the lane, pitch or board the two chips stack in the narrow control column. */
+  :is(#bowling-controls, #cricket-actions) #arena-boosts [role="button"] { max-width: none; }
+}
+
+/* Arena Boosts add one row under the play view, so the single-column games give up that height. */
+@media (min-width: 981px) and (min-height: 501px) {
+  #game-screen #game-scroll :is(#game-frame-basketball, #game-frame-turbo, #game-frame-galaxy):has(#arena-boosts) {
+    --stage-space: calc(var(--game-height) - 196px);
+  }
+  #game-screen #game-scroll :is(#game-frame-penalty, #game-frame-hyperpuck):has(#arena-boosts) {
+    --stage-space: calc(var(--game-height) - 196px);
+  }
+  #game-screen #game-frame-cricket:has(#arena-boosts) #cricket-ground {
+    height: calc(var(--game-height) * .47 - 64px) !important;
+  }
+}
+
+#game-max-club { padding: 0; }
+#game-max-club > #game-body { width: 100%; }
+#game-frame-club, #game-max-club { user-select: none; }
+#game-screen:has(#club-queue-badge) #game-scroll:has(#game-frame-club) {
+  margin-top: 0 !important;
+}
+
+/* "Continue as guest" stays a plain text link: the shared modal button fill would drop its
+   orange label under 5:1 contrast. The Pressable still provides a 36px tall hit target. */
+#arena-modal #arena-guest-continue,
+#arena-modal #arena-guest-continue:hover,
+#arena-modal #arena-guest-continue:active {
+  background-color: transparent !important;
+  background-image: none !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+
+/* Gamer ID picker: the same warm card as the Arena Currency dialog. */
+#arena-gamer-id-dialog {
+  background-image:
+    radial-gradient(120% 80% at 50% 0%, rgba(255, 190, 100, 0.14) 0%, rgba(255, 190, 100, 0) 60%),
+    linear-gradient(180deg, #2a1c14 0%, #1b120d 55%, #140d0a 100%) !important;
+}
+#arena-gamer-id-save:not([aria-disabled="true"]) {
+  background-image: linear-gradient(180deg, #ffb257 0%, #e8772e 55%, #c75a18 100%);
+}
+#arena-gamer-id-dialog [role="button"]:focus-visible,
+#arena-gamer-id-edit:focus-visible {
+  outline: 3px solid #ffe9b8;
+  outline-offset: 2px;
+}
+#arena-gamer-id-dialog:focus { outline: none; }
+#arena-player-name { overflow-wrap: anywhere; }
+@media (any-pointer: coarse) {
+  #arena-gamer-id-edit::after { content: ""; position: absolute; inset: -7px; }
 }

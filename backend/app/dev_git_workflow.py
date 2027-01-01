@@ -1,0 +1,858 @@
+"""Read-only Developer feedback/PR/claim monitor.
+
+Live workflow stages use a bounded, unauthenticated read of the *fixed* public
+upstream's pull request inventory. DB claims are independent cooperative
+coordination evidence, not GitHub state. An optional signed webhook invalidates
+a shared observation cache only; it never writes feedback, claims or PRs.
+This module accepts no GitHub API credential and exposes no invocation proof.
+"""
+from collections import defaultdict
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import logging
+import json
+import os
+import re
+from threading import Lock
+from contextvars import ContextVar
+from time import monotonic
+
+import httpx
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import Response
+from psycopg.types.json import Jsonb
+from starlette.concurrency import run_in_threadpool
+
+from app.db import get_connection
+from app.pr_lifecycle import ACTION_GRACE_SECONDS, CLOUD_DELAY_SECONDS, REPOSITORY, LifecycleError, _review_url
+
+GITHUB_URL = f"https://api.github.com/repos/{REPOSITORY}/pulls"
+GITHUB_PAGE_LIMIT = 4
+GITHUB_PAGE_SIZE = 100
+GITHUB_CACHE_SECONDS = 300
+# The shared webhook-backed cache reconciles every 15 minutes (4/hour) so the
+# 12/hour refresh budget keeps headroom for real PR state transitions.
+# Local fallback without a webhook keeps the five-minute window above.
+GITHUB_WEBHOOK_PERIODIC_SECONDS = 900
+EVENT_COALESCE_SECONDS = 15
+WEBHOOK_MAX_BYTES = 512 * 1024
+# Reserve the worst case (four requests) per refresh in a rolling hour.
+# Keep headroom below the public unauthenticated API limit, even on failures.
+GITHUB_REFRESHES_PER_HOUR = 12
+# One rolling-hour slot stays reserved for a settled catch-up refresh, so a
+# webhook burst cannot spend the whole budget before events go quiet.
+GITHUB_RESERVED_CATCH_UP_REFRESHES = 1
+logger = logging.getLogger(__name__)
+GITHUB_FETCH_LEASE_SECONDS = 45
+# synchronize (a commit push to an already-open PR) does not change open/draft/
+# merged state or the PR body headers the monitor reads, so it is not a hint.
+WEBHOOK_ACTIONS = frozenset({
+    "opened", "reopened", "edited", "ready_for_review",
+    "converted_to_draft", "closed",
+})
+webhook_router = APIRouter()
+# Fixed page URL only: never follow provider-supplied pagination/redirect URLs.
+# A header is its own line, plain, bold or as a list item like the PR template writes it.
+_HEADER = r"^[ \t]*(?:[-*+][ \t]+)?[*_]{0,3}"
+_COLON = r"[*_]{0,3}[ \t]*:"
+_VALUE = _COLON + r"[*_]{0,3}[ \t]*[*_]{0,3}"
+_END = r"[*_]{0,3}[ \t]*\r?$"
+_FEEDBACK_HEADER = re.compile(_HEADER + "Feedback" + _VALUE + r"#([1-9][0-9]{0,9})" + _END, re.I | re.M)
+_FEEDBACK_PREFIX = re.compile(_HEADER + "Feedback" + _COLON, re.I | re.M)
+_OWNER_HEADER = re.compile(
+    _HEADER + "Lifecycle[- ]Owner" + _VALUE
+    + r"@?([a-z0-9][a-z0-9-]{0,38})[ \t]+\(([a-z0-9][a-z0-9-]{0,79})\)" + _END, re.I | re.M,
+)
+_OWNER_PREFIX = re.compile(_HEADER + "Lifecycle[- ]Owner" + _COLON, re.I | re.M)
+# GitHub hides HTML comments, and the template's hidden guidance contains example
+# owner lines. A comment marker inside a code block or inline code is visible text.
+_CODE_OR_COMMENT = re.compile(
+    r"^[ \t]*(?:[-*+][ \t]+)?(?P<fence>`{3,}|~{3,})[^`\n]*\n.*?(?:^[ \t]*(?P=fence)[`~]*[ \t]*\r?$|\Z)"
+    r"|(?<!`)(?P<tick>`+)(?!`)[^\n]*?(?<!`)(?P=tick)(?!`)"
+    r"|(?P<comment><!--.*?(?:-->|\Z))", re.S | re.M,
+)
+_PR_LINK = re.compile(
+    rf"https://github\.com/{re.escape(REPOSITORY)}/pull/([1-9][0-9]{{0,9}})(?![0-9a-zA-Z/])", re.I
+)
+_GITHUB_FIXER = re.compile(r"^([a-z0-9][a-z0-9-]{0,38})\s+\(GitHub\)$", re.I)
+
+
+@dataclass(frozen=True)
+class Pull:
+    number: int
+    feedback_id: int | None
+    has_feedback_header: bool
+    state: str
+    login: str
+    actor: str | None
+    has_owner_header: bool = False
+
+
+@dataclass(frozen=True)
+class PullSnapshot:
+    status: str
+    observed_at: datetime | None
+    complete: bool
+    pulls: tuple[Pull, ...]
+
+
+_snapshot = PullSnapshot("unavailable", None, False, ())
+_next_fetch = 0.0
+_refresh_lock = Lock()
+# Set when feedback reaches fixed/closed, or when a monitor read sees a cached
+# open/draft PR behind that lifecycle. The next allowed refresh may run early,
+# but a failed fetch still waits out the normal cache window.
+_local_dirty = False
+_local_failed = False
+_local_last_attempt = 0.0
+
+
+def _parse_pull(raw: object) -> Pull | None:
+    if not isinstance(raw, dict):
+        return None
+    base, user = raw.get("base"), raw.get("user")
+    repo = base.get("repo") if isinstance(base, dict) else None
+    if not isinstance(repo, dict) or not isinstance(repo.get("full_name"), str):
+        return None
+    if repo["full_name"].casefold() != REPOSITORY.casefold() or base.get("ref") != "main":
+        return None
+    number = raw.get("number")
+    login = user.get("login") if isinstance(user, dict) else None
+    if type(number) is not int or not 0 < number <= 2_147_483_647 or not isinstance(login, str):
+        return None
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,38}", login, re.I):
+        return None
+    login = login.casefold()
+    state = raw.get("state")
+    if state == "open" and isinstance(raw.get("draft"), bool):
+        pr_state = "draft" if raw["draft"] else "ready"
+    elif state == "closed" and "merged_at" in raw:
+        merged = raw["merged_at"]
+        if merged is not None and (not isinstance(merged, str) or not merged):
+            return None
+        pr_state = "merged" if merged else "closed"
+    else:
+        return None
+    body = raw.get("body") if isinstance(raw.get("body"), str) else ""
+    body = _CODE_OR_COMMENT.sub(lambda match: "" if match["comment"] else match[0], body)
+    # Repeated headers are fine when every one is well formed and they all agree.
+    matches = _FEEDBACK_HEADER.findall(body)
+    headers = _FEEDBACK_PREFIX.findall(body)
+    feedback_id = int(matches[0]) if len(matches) == len(headers) and len(set(matches)) == 1 else None
+    owners = [(owner.casefold(), name.casefold()) for owner, name in _OWNER_HEADER.findall(body)]
+    owner_headers = _OWNER_PREFIX.findall(body)
+    actor = (owners[0][1] if len(owners) == len(owner_headers) and len(set(owners)) == 1
+             and owners[0][0] == login else None)
+    return Pull(number, feedback_id, bool(headers), pr_state, login, actor, bool(owner_headers))
+
+
+@dataclass(frozen=True)
+class _Conditional:
+    """Per-refresh ETag memo shared only within the calling thread/task."""
+    etag: str | None
+    cached: PullSnapshot | None
+    fresh_etag: str | None = None
+    not_modified: bool = False
+
+
+_conditional: ContextVar[_Conditional | None] = ContextVar("workflow_github_conditional", default=None)
+_local_etag: str | None = None
+
+
+def _log_refresh_failure(exc: BaseException) -> None:
+    # Status code or error type only: never upstream bodies, URLs or secrets.
+    if isinstance(exc, httpx.HTTPStatusError):
+        detail = f"HTTP {exc.response.status_code}"
+        remaining = exc.response.headers.get("x-ratelimit-remaining")
+        if remaining is not None and remaining.isdecimal():
+            detail += f", rate-limit remaining {remaining}"
+    else:
+        detail = type(exc).__name__
+    logger.warning("Git Workflow GitHub PR refresh failed: %s", detail)
+
+
+def _fetch_pulls() -> PullSnapshot:
+    memo = _conditional.get()
+    pulls = []
+    complete = False
+    etag = None
+    # Bound the inventory to at most four HTTP calls per five minutes per
+    # process; cold starts can still hit public rate limits, handled below.
+    with httpx.Client(timeout=httpx.Timeout(2.0, connect=1.5), follow_redirects=False) as client:
+        for page in range(1, GITHUB_PAGE_LIMIT + 1):
+            headers = {"Accept": "application/vnd.github+json",
+                       "X-GitHub-Api-Version": "2022-11-28",
+                       "User-Agent": "Game-Arena-workflow-monitor"}
+            # Sorted by most recently updated: any new or changed PR lands on
+            # the first page, so an unchanged first page means an unchanged
+            # inventory. A 304 does not count against GitHub's rate limit.
+            if page == 1 and memo is not None and memo.etag and memo.cached is not None and memo.cached.observed_at:
+                headers["If-None-Match"] = memo.etag
+            response = client.get(
+                GITHUB_URL,
+                params={"state": "all", "per_page": GITHUB_PAGE_SIZE, "page": page,
+                        "sort": "updated", "direction": "desc"},
+                headers=headers,
+            )
+            if page == 1 and response.status_code == 304 and "If-None-Match" in headers:
+                cached = memo.cached
+                _conditional.set(_Conditional(memo.etag, cached, memo.etag, True))
+                return PullSnapshot("ok", datetime.now(timezone.utc), cached.complete, cached.pulls)
+            response.raise_for_status()
+            if page == 1:
+                etag = response.headers.get("etag")
+            data = response.json()
+            if not isinstance(data, list) or len(data) > GITHUB_PAGE_SIZE:
+                raise ValueError("Invalid GitHub pull inventory.")
+            for item in data:
+                pull = _parse_pull(item)
+                if pull is not None:
+                    pulls.append(pull)
+            if "next" not in response.links:
+                complete = True
+                break
+    # Duplicates can occur if GitHub updates its pagination during the read.
+    # Keep the first observation and explicitly treat a shifted inventory as
+    # incomplete so absence is never presented as a verified lack of PR.
+    unique = {pull.number: pull for pull in reversed(pulls)}
+    complete = complete and len(unique) == len(pulls)
+    snapshot = PullSnapshot("ok", datetime.now(timezone.utc), complete, tuple(unique.values()))
+    if memo is not None:
+        _conditional.set(_Conditional(memo.etag, memo.cached, etag if isinstance(etag, str) and len(etag) <= 256 else None))
+    return snapshot
+
+
+def _local_refresh_due(now: float) -> bool:
+    if now >= _next_fetch:
+        return True
+    # A post-merge invalidation may refresh before the five-minute window,
+    # but not sooner than the shared event coalesce interval, and never
+    # during a failure backoff.
+    if not _local_dirty or _local_failed:
+        return False
+    return now >= _local_last_attempt + EVENT_COALESCE_SECONDS
+
+
+def _local_cached_view() -> PullSnapshot:
+    if _local_dirty and _snapshot.observed_at:
+        return PullSnapshot("stale", _snapshot.observed_at, _snapshot.complete, _snapshot.pulls)
+    if _local_dirty:
+        return PullSnapshot("unavailable", None, _snapshot.complete, _snapshot.pulls)
+    return _snapshot
+
+
+def _local_github_snapshot() -> PullSnapshot:
+    global _snapshot, _next_fetch, _local_dirty, _local_failed, _local_last_attempt
+    if not _local_refresh_due(monotonic()):
+        return _local_cached_view()
+    if not _refresh_lock.acquire(blocking=False):
+        # Another request is refreshing; keep DB polling responsive.
+        view = _local_cached_view()
+        if view.status == "ok":
+            return PullSnapshot("stale" if view.observed_at else "unavailable",
+                                view.observed_at, view.complete, view.pulls)
+        return view
+    try:
+        if not _local_refresh_due(monotonic()):
+            return _local_cached_view()
+        _local_last_attempt = monotonic()
+        token = _conditional.set(_Conditional(_local_etag, _snapshot))
+        try:
+            _snapshot = _fetch_pulls()
+            memo = _conditional.get()
+            if memo is not None:
+                globals()["_local_etag"] = memo.fresh_etag
+            _local_failed = False
+            _local_dirty = False
+        except (httpx.HTTPError, ValueError, TypeError) as exc:
+            # Never expose upstream exception content, credentials or response bodies.
+            _log_refresh_failure(exc)
+            _local_failed = True
+            _snapshot = PullSnapshot("stale" if _snapshot.observed_at else "unavailable",
+                                    _snapshot.observed_at, _snapshot.complete, _snapshot.pulls)
+        finally:
+            _conditional.reset(token)
+            # Negative cache failures (including rate limiting), not just success.
+            _next_fetch = monotonic() + GITHUB_CACHE_SECONDS
+        return _local_cached_view() if _local_dirty else _snapshot
+    finally:
+        _refresh_lock.release()
+
+
+def invalidate_github_pr_cache() -> None:
+    """Mark the shared and process-local PR observations dirty.
+
+    Called after feedback becomes fixed or closed. It never fetches GitHub and
+    never bypasses the existing coalesce window, failure backoff, or hourly budget.
+    A missing cache table must not fail the feedback write.
+    """
+    global _local_dirty
+    _local_dirty = True
+    try:
+        with get_connection() as conn:
+            conn.execute("""
+                UPDATE workflow_github_cache
+                SET event_version = event_version + 1,
+                    last_event_at = clock_timestamp()
+                WHERE singleton AND event_version <= observed_version
+            """)
+    except Exception:
+        return
+
+def init_workflow_monitor() -> None:
+    """One shared public-PR cache row; no player data, event payload or proof."""
+    with get_connection() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS workflow_github_cache (
+                singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+                event_version BIGINT NOT NULL DEFAULT 0,
+                observed_version BIGINT NOT NULL DEFAULT -1,
+                last_event_at TIMESTAMPTZ,
+                attempt BIGINT NOT NULL DEFAULT 0,
+                attempt_until TIMESTAMPTZ,
+                attempts TIMESTAMPTZ[] NOT NULL DEFAULT '{}',
+                next_periodic_at TIMESTAMPTZ,
+                next_allowed_at TIMESTAMPTZ,
+                observed_at TIMESTAMPTZ,
+                complete BOOLEAN NOT NULL DEFAULT FALSE,
+                pulls JSONB NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'unavailable'
+                    CHECK (status IN ('ok', 'stale', 'unavailable'))
+            )
+        """)
+        conn.execute("ALTER TABLE workflow_github_cache ADD COLUMN IF NOT EXISTS etag TEXT")
+        conn.execute("INSERT INTO workflow_github_cache (singleton) VALUES (TRUE) ON CONFLICT DO NOTHING")
+
+
+def _webhook_secret() -> str:
+    return os.environ.get("GIT_WORKFLOW_WEBHOOK_SECRET", "")
+
+
+def _record_webhook_hint(event_at: datetime) -> None:
+    # Duplicate or out-of-order deliveries cannot roll the cache backwards.
+    # Equal-timestamp events are coalesced; periodic reconciliation covers gaps.
+    with get_connection() as conn:
+        conn.execute("""
+            UPDATE workflow_github_cache
+            SET event_version = event_version + 1, last_event_at = %s
+            WHERE singleton AND (last_event_at IS NULL OR last_event_at < %s)
+        """, (event_at, event_at))
+
+
+def _edited_changes_observed_data(payload: dict) -> bool:
+    """Title-only edits cannot change the monitor, which reads PR bodies and state.
+
+    Feedback and Lifecycle-Owner headers live in the body, so body edits still
+    invalidate. A closed or merged PR whose body did not change is ignored too.
+    An edit without a changes object stays a hint unless the PR is closed.
+    """
+    if payload.get("action") != "edited":
+        return True
+    changes = payload.get("changes")
+    body_changed = isinstance(changes, dict) and "body" in changes
+    if body_changed:
+        return True
+    if isinstance(changes, dict):
+        return False
+    pull = payload.get("pull_request")
+    return not (isinstance(pull, dict) and pull.get("state") == "closed")
+
+
+def _event_time(payload: object) -> datetime | None:
+    if not isinstance(payload, dict):
+        return None
+    action = payload.get("action")
+    if not isinstance(action, str) or action not in WEBHOOK_ACTIONS:
+        return None
+    repository, pull = payload.get("repository"), payload.get("pull_request")
+    if not isinstance(repository, dict) or not isinstance(pull, dict):
+        return None
+    name = repository.get("full_name")
+    if not isinstance(name, str) or name.casefold() != REPOSITORY.casefold():
+        return None
+    if _parse_pull(pull) is None:  # fixed upstream, main, valid PR number/state
+        return None
+    updated = pull.get("updated_at")
+    if not isinstance(updated, str):
+        return None
+    try:
+        event_at = datetime.fromisoformat(updated.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if event_at.tzinfo is None or event_at > datetime.now(timezone.utc) + timedelta(minutes=5):
+        return None
+    return event_at
+
+
+@webhook_router.post("/api/github/workflow-webhook", status_code=204, include_in_schema=False)
+async def receive_workflow_webhook(request: Request) -> Response:
+    # Disabled by default. Only a maintainer-configured, separately signed
+    # GitHub delivery can affect cache freshness; no browser token is accepted.
+    secret = _webhook_secret()
+    if not secret:
+        raise HTTPException(404, "Not found.")
+    signature = request.headers.get("x-hub-signature-256", "")
+    if not re.fullmatch(r"sha256=[0-9a-f]{64}", signature):
+        raise HTTPException(403, "Invalid webhook signature.")
+    length = request.headers.get("content-length")
+    if length is not None and (len(length) > 8 or not length.isdecimal() or int(length) > WEBHOOK_MAX_BYTES):
+        raise HTTPException(413, "Webhook payload too large.")
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > WEBHOOK_MAX_BYTES:
+            raise HTTPException(413, "Webhook payload too large.")
+        raw.extend(chunk)
+    expected = "sha256=" + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature, expected):
+        raise HTTPException(403, "Invalid webhook signature.")
+    if request.headers.get("x-github-event") == "pull_request":
+        try:
+            payload = json.loads(raw)
+        except (ValueError, UnicodeError, RecursionError):
+            raise HTTPException(400, "Invalid webhook payload.") from None
+        event_at = _event_time(payload)
+        if event_at is not None and isinstance(payload, dict) and not _edited_changes_observed_data(payload):
+            event_at = None
+        if event_at is not None:
+            # A signed event is only a hint. Do not trust its draft/merge state,
+            # owner, feedback ID, URLs or any other payload as monitor state.
+            await run_in_threadpool(_record_webhook_hint, event_at)
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
+def _cached_snapshot(row: dict, *, stale: bool = False) -> PullSnapshot:
+    status = row["status"]
+    if stale:
+        status = "stale" if row["observed_at"] else "unavailable"
+    return PullSnapshot(status, row["observed_at"], row["complete"],
+                        tuple(Pull(**pull) for pull in row["pulls"]))
+
+
+def _shared_github_snapshot() -> PullSnapshot:
+    # This lock/reservation is shared by server instances, including cold
+    # starts. Release it before remote HTTP calls so other requests can read
+    # the last snapshot and refresh their DB claims independently.
+    with get_connection() as conn:
+        row = conn.execute("""
+            SELECT *, clock_timestamp() AS now
+            FROM workflow_github_cache WHERE singleton FOR UPDATE
+        """).fetchone()
+        now = row["now"]
+        dirty = row["event_version"] > row["observed_version"]
+        periodic = row["next_periodic_at"] is None or now >= row["next_periodic_at"]
+        # Debounce bursts: a dirty cache waits until webhook events have been
+        # quiet for the coalesce window before spending a refresh.
+        last_event = row["last_event_at"]
+        quiet = last_event is None or now >= last_event + timedelta(seconds=EVENT_COALESCE_SECONDS)
+        settled = dirty and quiet
+        pending = settled or (periodic and not dirty)
+        recent = [at for at in row["attempts"] if at > now - timedelta(hours=1)]
+        allowed = row["next_allowed_at"] is None or now >= row["next_allowed_at"]
+        idle = row["attempt_until"] is None or now >= row["attempt_until"]
+        budget = GITHUB_REFRESHES_PER_HOUR if settled else GITHUB_REFRESHES_PER_HOUR - GITHUB_RESERVED_CATCH_UP_REFRESHES
+        if not (pending and allowed and idle and len(recent) < budget):
+            return _cached_snapshot(row, stale=dirty or periodic or not idle)
+        attempt, version = row["attempt"] + 1, row["event_version"]
+        cached = _cached_snapshot(row)
+        conn.execute("""
+            UPDATE workflow_github_cache SET attempt = %s, attempts = %s,
+                attempt_until = %s, next_allowed_at = %s, next_periodic_at = %s
+            WHERE singleton
+        """, (attempt, recent + [now], now + timedelta(seconds=GITHUB_FETCH_LEASE_SECONDS),
+              now + timedelta(seconds=EVENT_COALESCE_SECONDS),
+              now + timedelta(seconds=GITHUB_WEBHOOK_PERIODIC_SECONDS)))
+    token = _conditional.set(_Conditional(row.get("etag"), cached))
+    try:
+        snapshot = _fetch_pulls()
+    except (httpx.HTTPError, ValueError, TypeError) as exc:
+        # Negative caching keeps rate-limit and transport failures isolated.
+        _log_refresh_failure(exc)
+        with get_connection() as conn:
+            conn.execute("""
+                UPDATE workflow_github_cache SET
+                    status = CASE WHEN observed_at IS NULL THEN 'unavailable' ELSE 'stale' END,
+                    attempt_until = NULL,
+                    next_allowed_at = clock_timestamp() + %s * interval '1 second'
+                WHERE singleton AND attempt = %s
+            """, (GITHUB_CACHE_SECONDS, attempt))
+    else:
+        # A takeover after expiry cannot be overwritten by an older fetch.
+        # A delivery during this fetch remains dirty for the next reservation.
+        memo = _conditional.get()
+        fresh_etag = memo.fresh_etag if memo is not None else None
+        not_modified = memo is not None and memo.not_modified
+        with get_connection() as conn:
+            conn.execute("""
+                UPDATE workflow_github_cache SET observed_version = %s,
+                    observed_at = %s, status = %s, complete = %s, pulls = %s,
+                    etag = %s, attempt_until = NULL
+                WHERE singleton AND attempt = %s
+            """, (version, snapshot.observed_at, snapshot.status, snapshot.complete,
+                  Jsonb([asdict(pull) for pull in snapshot.pulls]), fresh_etag, attempt))
+            if not_modified:
+                # A conditional 304 costs no GitHub API quota. Drop only this
+                # reservation from the rolling-hour budget. next_allowed_at and
+                # next_periodic_at stay in place so the next check cannot tight-loop.
+                conn.execute("""
+                    UPDATE workflow_github_cache SET attempts = COALESCE((
+                        SELECT array_agg(slot.at ORDER BY slot.ord)
+                        FROM unnest(attempts) WITH ORDINALITY AS slot(at, ord)
+                        WHERE slot.ord IS DISTINCT FROM (
+                            SELECT max(candidate.ord)
+                            FROM unnest(attempts) WITH ORDINALITY AS candidate(at, ord)
+                            WHERE candidate.at = %s
+                        )
+                    ), '{}')
+                    WHERE singleton AND attempt = %s
+                """, (now, attempt))
+    finally:
+        _conditional.reset(token)
+    with get_connection() as conn:
+        current = conn.execute("SELECT * FROM workflow_github_cache WHERE singleton").fetchone()
+        return _cached_snapshot(current, stale=current["event_version"] > current["observed_version"])
+
+
+def github_snapshot() -> PullSnapshot:
+    # Without an explicitly wired, signed webhook retain the existing bounded
+    # five-minute reconciliation behavior; no new configuration is required.
+    return _shared_github_snapshot() if _webhook_secret() else _local_github_snapshot()
+
+
+
+# Keep a single repeatable-read snapshot of feedback, claim records and DB
+# time. Active locks and leases sort ahead of ordinary rows; ID searches are
+# exact and orphaned claim records stay visible even if their report is absent.
+_REPORT_CTE = """
+WITH reports AS (
+    SELECT DISTINCT ON (id) id, message, status, pr_details, fixer, fixer_actor
+    FROM (
+        SELECT id, message, status, pr_details, fixer, fixer_actor, 0 AS source_order FROM private_feedback
+        UNION ALL
+        SELECT id, message, status, pr_details, fixer, fixer_actor, 1 AS source_order FROM feedback
+    ) AS all_reports
+    ORDER BY id, source_order
+), ids AS (
+    SELECT id FROM reports
+    UNION SELECT feedback_id FROM pr_lifecycle_jobs
+), priority AS (
+    SELECT feedback_id, MAX(CASE WHEN active_action IS NOT NULL THEN 3
+        WHEN lease_expires_at > CURRENT_TIMESTAMP THEN 2
+        WHEN worker_id IS NOT NULL THEN 1 ELSE 0 END) AS active_priority
+    FROM pr_lifecycle_jobs GROUP BY feedback_id
+)
+"""
+
+_CLAIMS_SQL = """
+SELECT feedback_id, pr_number, owner_login, actor, job_type, worker_id,
+       generation, head_sha, eligible_at, claimed_at, last_renewed_at,
+       lease_expires_at, active_action, action_started_at,
+       action_started_generation, action_retry_granted, completed_at,
+       updated_at, last_verified_action,
+       review_outcome, review_url, review_send_backs,
+       CASE WHEN checkpoint IS NOT NULL AND NOT checkpoint_redacted THEN '[redacted]'
+            WHEN invocation_id IS NOT NULL AND invocation_id <> ''
+            THEN replace(checkpoint, invocation_id, '[redacted]')
+            ELSE checkpoint END AS checkpoint
+FROM pr_lifecycle_jobs WHERE feedback_id = ANY(%s)
+ORDER BY feedback_id, updated_at DESC, pr_number, job_type
+"""
+
+
+def _database_snapshot(feedback_id: int | None, limit: int, offset: int,
+                       active_only: bool, feedback_status: str | None):
+    # Exact-ID lookup always finds a report regardless of its status. The
+    # unfinished-work filter is applied before LIMIT/OFFSET for older reports.
+    id_where = "WHERE ids.id = %s" if feedback_id is not None else ""
+    id_params = (feedback_id,) if feedback_id is not None else ()
+    where, params = id_where, id_params
+    if feedback_id is None:
+        if feedback_status is not None:
+            where, params = "WHERE reports.status = %s", (feedback_status,)
+        elif active_only:
+            where = "WHERE reports.status IN ('in_progress', 'fixed')"
+
+    with get_connection() as connection:
+        connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        now = connection.execute("SELECT clock_timestamp() AS now").fetchone()["now"]
+        counts = connection.execute(
+            _REPORT_CTE + f"""
+            SELECT COUNT(*) AS all_total,
+                   COUNT(*) FILTER (WHERE reports.status = 'in_progress') AS in_progress_total,
+                   COUNT(*) FILTER (WHERE reports.status = 'fixed') AS fixed_total
+            FROM ids LEFT JOIN reports ON reports.id = ids.id
+            {id_where}
+            """, id_params
+        ).fetchone()
+        counts = {key: int(value) for key, value in counts.items()}
+        counts["active_total"] = counts["in_progress_total"] + counts["fixed_total"]
+        filtered = feedback_id is None and (active_only or feedback_status is not None)
+        total = (counts[feedback_status + "_total"] if filtered and feedback_status is not None
+                 else counts["active_total"] if filtered else counts["all_total"])
+
+        def page(page_where, page_params, page_offset):
+            return connection.execute(
+                _REPORT_CTE + f"""
+                SELECT ids.id, reports.message, reports.status, reports.pr_details,
+                       reports.fixer, reports.fixer_actor
+                FROM ids LEFT JOIN reports ON reports.id = ids.id
+                LEFT JOIN priority ON priority.feedback_id = ids.id
+                {page_where}
+                ORDER BY COALESCE(priority.active_priority, 0) DESC, ids.id DESC
+                LIMIT %s OFFSET %s
+                """, (*page_params, limit, page_offset)
+            ).fetchall()
+
+        rows = page(where, params, offset)
+        # Retain the existing page-scoped stage/summary counters even when a
+        # status filter omits closed work. Reference the first unfiltered page
+        # (bounded by the same limit) so the other stage tiles stay informative.
+        reference = page(id_where, id_params, 0) if filtered else rows
+        ids = list({row["id"] for row in rows} | {row["id"] for row in reference})
+        jobs = connection.execute(_CLAIMS_SQL, (ids,)).fetchall() if ids else []
+    return now, total, counts, rows, reference, jobs
+
+
+_CLAIM_FIELDS = (
+    "pr_number", "owner_login", "actor", "job_type", "worker_id", "generation", "head_sha",
+    "eligible_at", "claimed_at", "last_renewed_at", "lease_expires_at",
+    "active_action", "action_started_at", "action_started_generation", "action_retry_granted",
+    "completed_at", "updated_at", "checkpoint", "last_verified_action",
+    "review_outcome", "review_url", "review_send_backs",
+)
+
+
+def _claim_view(job: dict, now: datetime) -> dict:
+    expiry = job.get("lease_expires_at")
+    expired = expiry is not None and expiry <= now
+    inherited = (job.get("active_action") is not None
+                 and job.get("action_started_generation") is not None
+                 and job["generation"] > job["action_started_generation"])
+    recovery = job.get("active_action") and (expired or inherited)
+    if recovery:
+        status = "recovery_needed"
+    elif job.get("completed_at") is not None:
+        status = "completed"
+    elif job.get("worker_id") is None:
+        status = "unclaimed"
+    elif expired or expiry is None:
+        status = "expired"
+    else:
+        status = "active"
+    recovery_at = None
+    if job.get("active_action") and expiry is not None and job.get("action_started_at"):
+        # Informational only: local takeover requires both lease expiry and
+        # grace; cloud additionally waits for the worker-attested eligibility.
+        recovery_at = max(expiry, job["action_started_at"] +
+                          timedelta(seconds=ACTION_GRACE_SECONDS[job["job_type"]]))
+    safe = {field: job.get(field) for field in _CLAIM_FIELDS}
+    if safe["checkpoint"] and job.get("invocation_id"):
+        safe["checkpoint"] = safe["checkpoint"].replace(job["invocation_id"], "[redacted]")
+    safe["status"] = status
+    if safe.get("review_url") is not None:
+        try:
+            safe["review_url"] = _review_url(safe["review_url"], job["pr_number"])
+        except LifecycleError:
+            safe["review_url"] = None
+    safe["recovery_eligible_at"] = recovery_at
+    safe["cloud_eligible_at"] = job["eligible_at"] + timedelta(seconds=CLOUD_DELAY_SECONDS)
+    return {key: value.isoformat() if isinstance(value, datetime) else value
+            for key, value in safe.items()}
+
+
+def _match_pull(report: dict, jobs: list[dict], snapshot: PullSnapshot) -> tuple[Pull | None, bool]:
+    # A current PR with one unambiguous Feedback header is primary, but an
+    # unrelated PR must not hijack an already assigned feedback by mentioning
+    # its ID. A legacy PR with no header needs an exact saved upstream URL
+    # plus a known matching owner. Never override a conflicting/malformed
+    # header with a worker claim or stored free text.
+    feedback_id = report["id"]
+    linked = {int(number) for number in _PR_LINK.findall(report.get("pr_details") or "")}
+    fixer = _GITHUB_FIXER.fullmatch(report.get("fixer") or "")
+    owner = fixer[1].casefold() if fixer else None
+    assigned_actor = (report.get("fixer_actor") or "").casefold()
+    by_number = defaultdict(list)
+    for job in jobs:
+        by_number[job["pr_number"]].append(job)
+    referenced = [pull for pull in snapshot.pulls
+                  if pull.feedback_id == feedback_id or pull.number in linked or pull.number in by_number]
+    candidates = []
+    for pull in referenced:
+        # pr_review rows are recorded by the reviewer (often the maintainer), so
+        # they neither corroborate nor contradict the PR's lifecycle owner.
+        owner_jobs = [job for job in by_number[pull.number] if job["job_type"] != "pr_review"]
+        job_matches = [job for job in owner_jobs
+                       if pull.login == job["owner_login"].casefold()
+                       and (not pull.actor or pull.actor == job["actor"].casefold())]
+        if owner and pull.login != owner:
+            continue
+        if assigned_actor and pull.actor and pull.actor != assigned_actor:
+            continue
+        if pull.has_owner_header and not pull.actor:
+            continue
+        if owner_jobs and not job_matches:
+            continue
+        corroborated = bool(owner or job_matches)
+        header = pull.feedback_id == feedback_id
+        legacy = not pull.has_feedback_header and pull.number in linked
+        if ((header and (corroborated or pull.number in linked))
+                or (legacy and corroborated)):
+            candidates.append(pull)
+
+    if not candidates:
+        return None, bool(referenced)
+    # Choose an exact active claim if uniquely associated. Otherwise prefer
+    # the current open PR rather than old merged work. Never choose between
+    # multiple unresolved PRs solely by their numeric ordering.
+    active_numbers = {job["pr_number"] for job in jobs
+                      if job.get("worker_id") or job.get("active_action")}
+    active = [pull for pull in candidates if pull.number in active_numbers]
+    if len(active) == 1:
+        return active[0], False
+    if len(active) > 1:
+        return None, True
+    opened = [pull for pull in candidates if pull.state in ("draft", "ready")]
+    relevant = opened or [pull for pull in candidates if pull.state == "merged"] or candidates
+    if len(relevant) == 1:
+        return relevant[0], False
+    linked_candidates = [pull for pull in relevant if pull.number in linked]
+    if len(linked_candidates) == 1:
+        return linked_candidates[0], False
+    return None, True
+
+
+
+def _merged_lifecycle_stage(pull: Pull, claims: list[dict]) -> str:
+    unfinished = any(claim["pr_number"] == pull.number
+                     and claim["job_type"] == "post_merge_verification"
+                     and claim["status"] != "completed" for claim in claims)
+    return "post_merge" if unfinished else "merged"
+
+
+def _lifecycle_past_open_pr(status: str, claims: list[dict]) -> bool:
+    # Fixed means the PR already merged. A post-merge claim is the same signal
+    # even if the feedback row has not been marked fixed yet.
+    return status == "fixed" or any(claim["job_type"] == "post_merge_verification" for claim in claims)
+
+
+def _guard_stale_open_pr_stage(status: str, stage: str, pull: Pull | None, claims: list[dict]) -> str:
+    """Do not let a cached open/draft PR pull a post-merge row back to PR draft.
+
+    The observed pr_state stays whatever GitHub last reported. Only the lifecycle
+    stage badge is kept consistent with fixed feedback or a post-merge claim.
+    """
+    if status == "closed" or pull is None or pull.state not in ("draft", "ready"):
+        return stage
+    if not _lifecycle_past_open_pr(status, claims):
+        return stage
+    if stage not in ("pr_draft", "pr_ready", "unknown"):
+        return stage
+    return _merged_lifecycle_stage(pull, claims)
+
+
+def _report_view(report: dict, jobs: list[dict], snapshot: PullSnapshot, now: datetime) -> dict:
+    status = report.get("status") or "unknown"
+    pull, association_unknown = _match_pull(report, jobs, snapshot)
+    claims = [_claim_view(job, now) for job in jobs]
+    # State of a feedback item and observed GitHub state remain separate.
+    if status == "closed":
+        stage = "closed"
+    elif pull is not None and snapshot.status == "ok":
+        if pull.state == "merged":
+            stage = _merged_lifecycle_stage(pull, claims)
+        elif pull.state in ("draft", "ready"):
+            stage = "pr_" + pull.state
+        else:
+            stage = "unknown"  # A closed but unmerged PR is not a successful merge.
+    elif pull or association_unknown or jobs or report.get("pr_details") or status in ("fixed", "deployed", "unknown"):
+        stage = "unknown"
+    elif status == "open":
+        stage = "open"
+    elif status == "in_progress" and snapshot.status == "ok" and snapshot.complete:
+        stage = "in_progress"
+    else:
+        stage = "unknown"
+    stage = _guard_stale_open_pr_stage(status, stage, pull, claims)
+    # Show a stored claim number as a claim-derived reference even when
+    # GitHub is unavailable, but don't turn it into a verified PR URL/state.
+    fallback = next((job for job in jobs if job["job_type"] != "pr_review"), None) or (jobs[0] if jobs else None)
+    fixer = _GITHUB_FIXER.fullmatch(report.get("fixer") or "")
+    return {
+        "feedback_id": report["id"],
+        "message": report.get("message") or "Feedback record unavailable",
+        "feedback_status": status,
+        "stage": stage,
+        "pr_number": pull.number if pull else fallback["pr_number"] if fallback else None,
+        "pr_state": pull.state if pull else "unknown" if fallback or association_unknown or report.get("pr_details") else None,
+        "pr_url": f"https://github.com/{REPOSITORY}/pull/{pull.number}" if pull else None,
+        "owner_login": pull.login if pull else fallback["owner_login"] if fallback else fixer[1] if fixer else None,
+        "actor": (pull.actor if pull else None) or (fallback["actor"] if fallback else report.get("fixer_actor")),
+        "claims": claims,
+    }
+
+
+
+def _cached_pr_lags_post_merge(reports: list[dict], grouped: dict, snapshot: PullSnapshot) -> bool:
+    seen = set()
+    for report in reports:
+        if report["id"] in seen:
+            continue
+        seen.add(report["id"])
+        status = report.get("status") or "unknown"
+        if status == "closed":
+            continue
+        jobs = grouped[report["id"]]
+        if not _lifecycle_past_open_pr(status, jobs):
+            continue
+        pull, _unknown = _match_pull(report, jobs, snapshot)
+        if pull is not None and pull.state in ("draft", "ready"):
+            return True
+    return False
+
+
+def list_workflow(feedback_id: int | None, limit: int, offset: int,
+                  active_only: bool = False, feedback_status: str | None = None) -> dict:
+    # Resolve bounded remote reads outside the DB transaction; claims and time
+    # are then sampled together, after any network wait.
+    snapshot = github_snapshot()
+    now, total, counts, reports, reference, jobs = _database_snapshot(
+        feedback_id, limit, offset, active_only, feedback_status)
+    grouped_for_refresh = defaultdict(list)
+    for job in jobs:
+        grouped_for_refresh[job["feedback_id"]].append(job)
+    if _cached_pr_lags_post_merge(reference + reports, grouped_for_refresh, snapshot):
+        invalidate_github_pr_cache()
+        snapshot = github_snapshot()
+    grouped = defaultdict(list)
+    for job in jobs:
+        grouped[job["feedback_id"]].append(job)
+    # Each report may occur in both pages. Resolve its PR/claims only once.
+    views = {report["id"]: _report_view(report, grouped[report["id"]], snapshot, now)
+             for report in {row["id"]: row for row in reference + reports}.values()}
+    rows = [views[report["id"]] for report in reports]
+    reference_rows = [views[report["id"]] for report in reference]
+    stage_counts = dict.fromkeys(("open", "in_progress", "pr_draft", "pr_ready",
+                                  "merged", "post_merge", "closed", "unknown"), 0)
+    for row in reference_rows:
+        stage_counts[row["stage"]] += 1
+    states = [claim["status"] for row in reference_rows for claim in row["claims"]]
+    return {
+        "server_time": now.isoformat(),
+        "github_status": snapshot.status,
+        "github_complete": snapshot.complete,
+        "github_observed_at": snapshot.observed_at.isoformat() if snapshot.observed_at else None,
+        "rows": rows,
+        "total": total,
+        **counts,
+        "stage_counts": stage_counts,
+        "summary_counts": {
+            "active_claims": states.count("active"),
+            "needs_attention": sum(state in ("expired", "recovery_needed", "unknown") for state in states),
+            "awaiting_verification": sum(row["stage"] == "merged" and not any(
+                claim["status"] in ("active", "recovery_needed", "unknown") for claim in row["claims"]
+            ) for row in reference_rows),
+            "closed_feedback": stage_counts["closed"],
+        },
+        "reference_count": len(reference_rows),
+    }

@@ -1,18 +1,29 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { BullseyeStage } from "./BullseyeStage";
+import { useDuel } from "./club/arenaDuel";
 import { GameFrame } from "./GameFrame";
 import { BULL_THROW_MS } from "./BullseyeWorld";
 import { playDartThrow, preloadDartThrow } from "./bullseyeSound";
 import { DART_LAND_S, dartSticksInBoard, playDartHit, unlockDartHitSound } from "./bullseyeHitSound";
+import { useSpacebarStartReplay } from "./useSpacebarStartReplay";
+import { useGameSession } from "./gameSessionContext";
+import { BoostBar } from "./boosts/BoostBar";
+import { useBoosts } from "./boosts/useBoosts";
 
 const ORDER = [20, 1, 18, 4, 13, 6, 10, 15, 2, 17, 3, 19, 7, 16, 8, 11, 14, 9, 12, 5];
 const DARTS = 5;
 const CX = 300;
 const CY = 280;
 const R = 220;
+const ZOOM_DARTS = 2;
+const ZOOM_SWAY = 0.35;
 
 type Dart = { x: number; y: number; score: number; label: string };
+
+function totalScore(darts: Dart[], seat?: number) {
+  return darts.reduce((sum, dart, i) => sum + (seat === undefined || i % 2 === seat ? dart.score : 0), 0);
+}
 
 function scoreAt(x: number, y: number): { score: number; label: string } {
   const dx = x - CX;
@@ -29,45 +40,75 @@ function scoreAt(x: number, y: number): { score: number; label: string } {
 }
 
 // A small hand sway around the point the player is aiming at.
-function swayAt(t: number, base: { x: number; y: number }) {
+function swayAt(t: number, base: { x: number; y: number }, scale = 1) {
   return {
-    x: base.x + Math.sin(t * 1.6) * 9 + Math.sin(t * 2.7 + 1.1) * 4,
-    y: base.y + Math.sin(t * 1.25 + 0.6) * 8 + Math.cos(t * 2.1) * 3,
+    x: base.x + (Math.sin(t * 1.6) * 9 + Math.sin(t * 2.7 + 1.1) * 4) * scale,
+    y: base.y + (Math.sin(t * 1.25 + 0.6) * 8 + Math.cos(t * 2.1) * 3) * scale,
   };
 }
 
 export function Bullseye({ blocked = false, onDart }: { blocked?: boolean; onDart?: (dart: Dart, gameFinished: boolean, gameScore: number) => void }) {
+  const duel = useDuel("bullseye");
+  const duelRef = useRef(duel);
+  duelRef.current = duel;
+  const pending = useRef(false);
+  const animation = useRef(0);
+  const [started, setStarted] = useState(false);
   const [darts, setDarts] = useState<Dart[]>([]);
   const [aim, setAim] = useState({ x: CX, y: CY });
   const [flight, setFlight] = useState<Dart | null>(null);
-  const [flightStart, setFlightStart] = useState(0);
+  const flightTime = useRef(0);
+  const flightFrame = useRef(0);
   const aimRef = useRef(aim);
   const pointerRef = useRef({ x: CX, y: CY });
   const timeRef = useRef(0);
   const busy = useRef(false);
   const dartsRef = useRef<Dart[]>([]);
   const onDartRef = useRef(onDart);
-  const hitTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   onDartRef.current = onDart;
-  const blockedRef = useRef(blocked);
-  blockedRef.current = blocked;
-  const done = darts.length >= DARTS && !flight;
-  const total = darts.reduce((sum, dart) => sum + dart.score, 0);
+  const boosts = useBoosts("bullseye");
+  const [zoomDarts, setZoomDarts] = useState(0);
+  const sway = useRef(1);
+  sway.current = zoomDarts ? ZOOM_SWAY : 1;
+  const waitingToStart = !duel && !started;
+  const held = blocked || waitingToStart || !!duel?.pauseState || !!boosts.pending;
+  const blockedRef = useRef(held);
+  blockedRef.current = held;
+  useLayoutEffect(() => {
+    flightFrame.current = performance.now();
+  }, [held]);
+  const done = darts.length >= (duel ? 2 : 1) * DARTS && !flight;
+  const total = totalScore(darts, duel?.seat);
+  const used = duel ? Math.floor((darts.length + 1 - duel.seat) / 2) : darts.length;
+  const myTurn = !duel || darts.length % 2 === duel.seat;
+  const canThrow = !held && !done && !flight && myTurn && !pending.current &&
+    (!duel || (duel.live && duel.events.length === darts.length));
   const last = darts[darts.length - 1];
+  const soloStarted = started && !done;
+  useGameSession(duel ? (duel.live ? "online" : "idle") : soloStarted ? "solo" : "idle", {
+    summarize: () => `${totalScore(dartsRef.current)} points · Dart ${Math.min(DARTS, dartsRef.current.length + 1)} of ${DARTS}`,
+  });
+
+  useEffect(() => {
+    if (!blocked) duelRef.current?.ready();
+  }, [blocked, duel?.room]);
 
   useEffect(() => {
     preloadDartThrow();
   }, []);
 
   useEffect(() => {
+    if (waitingToStart) return;
     let frame = 0;
     let lastNow = performance.now();
     const tick = (now: number) => {
       const dt = Math.min(0.05, (now - lastNow) / 1000);
       lastNow = now;
-      if (!busy.current && dartsRef.current.length < DARTS) {
+      const current = duelRef.current;
+      const count = dartsRef.current.length;
+      if (!blockedRef.current && !busy.current && !pending.current && (current ? current.live && !current.pauseState && count % 2 === current.seat && count < 2 * DARTS : count < DARTS)) {
         timeRef.current += dt;
-        const next = swayAt(timeRef.current, pointerRef.current);
+        const next = swayAt(timeRef.current, pointerRef.current, sway.current);
         aimRef.current = next;
         setAim(next);
       }
@@ -75,56 +116,106 @@ export function Bullseye({ blocked = false, onDart }: { blocked?: boolean; onDar
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, []);
+  }, [waitingToStart]);
 
   function pointAt(x: number, y: number) {
+    if (blockedRef.current) return;
     pointerRef.current = { x, y };
+    // A tap aims and throws in the same event, before the next animation frame.
+    aimRef.current = swayAt(timeRef.current, pointerRef.current, sway.current);
   }
 
   function throwDart() {
-    if (busy.current || dartsRef.current.length >= DARTS) return;
+    const current = duelRef.current;
+    const count = dartsRef.current.length;
+    if (busy.current || blockedRef.current || current?.pauseState || pending.current || count >= (current ? 2 : 1) * DARTS) return;
+    if (current) {
+      if (!current.live || current.seat !== count % 2 || current.events.length !== count) return;
+      pending.current = true;
+      const { x, y } = aimRef.current;
+      current.play([x, y].map(n => Math.max(-600, Math.min(1200, n))));
+      return;
+    }
+    animateDart(aimRef.current);
+  }
+
+  function animateDart(point: { x: number; y: number }) {
     busy.current = true;
-    const point = aimRef.current;
     const result = scoreAt(point.x, point.y);
     const dart = { ...point, ...result };
+    flightTime.current = 0;
     setFlight(dart);
     playDartThrow();
-    const started = performance.now();
-    setFlightStart(started);
-    // Play the board impact at the moment the dart lands (LAND seconds into the throw).
     unlockDartHitSound();
-    if (dartSticksInBoard(dart.x, dart.y)) {
-      hitTimer.current = setTimeout(playDartHit, DART_LAND_S * 1000);
-    }
+    flightFrame.current = performance.now();
+    let awaitingImpact = dartSticksInBoard(dart.x, dart.y);
+    const duration = (dart.label === "Bullseye" ? BULL_THROW_MS : 2700) / 1000;
     const animate = (now: number) => {
-      // A bullseye plays the slower fin-separation and petal-fall animation.
-      if (now - started < (dart.label === "Bullseye" ? BULL_THROW_MS : 2700)) {
-        requestAnimationFrame(animate);
+      // Use the same clock for scoring, sound and the rendered dart. Advance it
+      // only during play, so even a dart in flight can be suspended.
+      if (duelRef.current ? !duelRef.current.pauseState : !blockedRef.current) {
+        flightTime.current += Math.max(0, now - flightFrame.current) / 1000;
+      }
+      flightFrame.current = now;
+      if (awaitingImpact && flightTime.current >= DART_LAND_S) {
+        awaitingImpact = false;
+        playDartHit();
+      }
+      if (flightTime.current < duration) {
+        animation.current = requestAnimationFrame(animate);
         return;
       }
       const next = [...dartsRef.current, dart];
-      onDartRef.current?.(dart, next.length >= DARTS, next.reduce((sum, item) => sum + item.score, 0));
+      const current = duelRef.current;
+      if (current) current.progress(totalScore(next, current.seat), next.length >= 2 * DARTS);
+      else onDartRef.current?.(dart, next.length >= DARTS, totalScore(next));
       dartsRef.current = next;
       setDarts(next);
       setFlight(null);
+      setZoomDarts(left => Math.max(0, left - 1));
       busy.current = false;
     };
-    requestAnimationFrame(animate);
+    animation.current = requestAnimationFrame(animate);
   }
 
   useEffect(() => {
-    // Preload the impact sound; drop a pending one if the game closes mid-flight.
+    if (held || !duel?.live || busy.current || duel.events.length <= darts.length) return;
+    pending.current = false;
+    // Rebuild the board on reconnect without making players watch every previous flight.
+    if (duel.events.length > darts.length + 1) {
+      dartsRef.current = duel.events.slice(0, -1).map(({ data: [x, y] }) => ({ x, y, ...scoreAt(x, y) }));
+      setDarts(dartsRef.current);
+    }
+    const [x, y] = duel.events[duel.events.length - 1].data;
+    animateDart({ x, y });
+  }, [held, duel?.live, duel?.events.length, darts.length]);
+
+  useEffect(() => {
+    // Preload the impact sound before the first throw.
     unlockDartHitSound();
     return () => {
-      if (hitTimer.current) clearTimeout(hitTimer.current);
+      cancelAnimationFrame(animation.current);
+      busy.current = false;
     };
   }, []);
+
+  function start() {
+    setStarted(true);
+  }
 
   function reset() {
     dartsRef.current = [];
     setDarts([]);
     setFlight(null);
     busy.current = false;
+    setZoomDarts(0);
+    boosts.newRun();
+  }
+
+  function retryDart() {
+    if (busy.current) return;
+    dartsRef.current = dartsRef.current.slice(0, -1);
+    setDarts(dartsRef.current);
   }
 
   useEffect(() => {
@@ -142,42 +233,61 @@ export function Bullseye({ blocked = false, onDart }: { blocked?: boolean; onDar
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // All five darts of the game stay on the board.
-  const shown = darts;
+  const startOrReplay = waitingToStart ? start : reset;
+  useSpacebarStartReplay(!duel && (waitingToStart || done), startOrReplay, blocked);
 
   return (
     <GameFrame game="bullseye" gap={10}>
-      <BullseyeStage aim={aim} stuck={shown} flight={flight} flightStart={flightStart} done={done} onAim={pointAt} onThrow={throwDart} />
-      <View style={styles.hud}>
-        <View style={styles.plaque}>
-          <Text style={styles.plaqueLabel}>SCORE</Text>
-          <Text style={styles.score}>{total}</Text>
+      <BullseyeStage aim={aim} stuck={darts} flight={flight} flightTime={flightTime} done={waitingToStart || done || (!myTurn && !flight)} onAim={pointAt} onThrow={throwDart} zoom={zoomDarts > 0} />
+      {!waitingToStart ? (
+        <View nativeID="bullseye-hud" style={styles.hud}>
+          <View style={styles.plaque}>
+            <Text style={styles.plaqueLabel}>SCORE</Text>
+            <Text style={styles.score}>{total}</Text>
+          </View>
+          <View style={styles.darts}>
+            {Array.from({ length: DARTS }, (_, index) => (
+              <View key={index} style={[styles.dartPip, index < used && styles.dartPipUsed, index === used && !done && myTurn && styles.dartPipNext]} />
+            ))}
+          </View>
+          <View style={[styles.plaque, styles.plaqueRight]}>
+            <Text style={styles.plaqueLabel}>{done ? "RESULT" : !duel ? "DART" : myTurn ? "YOUR DART" : "RIVAL"}</Text>
+            <Text style={styles.status}>
+              {done ? "Game over" : `${Math.min(DARTS, (duel ? Math.floor(darts.length / 2) : darts.length) + 1)} / ${DARTS}`}
+              {last ? `  ·  ${last.label} +${last.score}` : ""}
+            </Text>
+          </View>
         </View>
-        <View style={styles.darts}>
-          {Array.from({ length: DARTS }, (_, index) => (
-            <View key={index} style={[styles.dartPip, index < darts.length && styles.dartPipUsed, index === darts.length && !done && styles.dartPipNext]} />
-          ))}
-        </View>
-        <View style={[styles.plaque, styles.plaqueRight]}>
-          <Text style={styles.plaqueLabel}>{done ? "RESULT" : "DART"}</Text>
-          <Text style={styles.status}>
-            {done ? "Game over" : `${Math.min(DARTS, darts.length + 1)} / ${DARTS}`}
-            {last ? `  ·  ${last.label} +${last.score}` : ""}
-          </Text>
-        </View>
-      </View>
-      {done ? (
-        <Pressable accessibilityRole="button" style={({ pressed }) => [styles.button, pressed && styles.buttonPressed]} onPress={reset}>
+      ) : null}
+      {!duel && !done && !waitingToStart ? (
+        <BoostBar boosts={boosts} blocked={blocked} controls={{
+          // A bullseye already counted toward challenges, so it stays.
+          retry_shot: { ready: !flight && !!last && last.label !== "Bullseye", apply: retryDart },
+          aim_zoom: { ready: !flight, active: zoomDarts, apply: () => setZoomDarts(ZOOM_DARTS) },
+        }} />
+      ) : null}
+      {(waitingToStart || done) && !duel ? (
+        <Pressable
+          nativeID={waitingToStart ? "bullseye-start" : undefined}
+          accessibilityRole="button"
+          disabled={blocked}
+          style={({ pressed }) => [styles.button, pressed && styles.buttonPressed]}
+          onPress={startOrReplay}
+        >
           <View style={styles.buttonShine} pointerEvents="none" />
-          <Text style={styles.buttonLabel}>Play again</Text>
+          <Text style={styles.buttonLabel}>{waitingToStart ? "Start game" : "Play again"}</Text>
         </Pressable>
-      ) : (
-        <Pressable accessibilityRole="button" style={({ pressed }) => [styles.button, pressed && styles.buttonPressed]} onPress={throwDart}>
+      ) : done ? null : (
+        <Pressable accessibilityRole="button" disabled={!canThrow} style={({ pressed }) => [styles.button, pressed && styles.buttonPressed, !canThrow && { opacity: 0.65 }]} onPress={throwDart}>
           <View style={styles.buttonShine} pointerEvents="none" />
-          <Text style={styles.buttonLabel}>Throw dart</Text>
+          <Text style={styles.buttonLabel}>{duel && !myTurn ? "Rival’s turn" : "Throw dart"}</Text>
         </Pressable>
       )}
-      <Text style={styles.hint}>Move the mouse to aim. Your hand sways a little. Click the board or press Throw dart. Throw 5 darts and get the highest score you can. Bullseye is 50.</Text>
+      <Text style={styles.hint}>
+        {waitingToStart ? "Throw five darts for the highest score. A bullseye is worth 50 points."
+          : duel ? "Take turns throwing five darts each. Tap to throw or aim and press Space. Bullseye scores 50."
+          : "Tap the board to throw, or move the mouse to aim. Your hand sways a little. Click the board or press Throw dart. Throw 5 darts and get the highest score you can. Bullseye is 50."}
+      </Text>
     </GameFrame>
   );
 }

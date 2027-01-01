@@ -1,6 +1,6 @@
 /* eslint-disable react/no-unknown-property */
 import { useFrame, useThree } from "@react-three/fiber";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import scoreboardModel from "../assets/models/scoreboard.glb";
@@ -8,6 +8,7 @@ import spectatorModel from "../assets/models/spectator.glb";
 import spotlightModel from "../assets/models/spotlight.glb";
 import trussModel from "../assets/models/truss.glb";
 import { SHOTS_PER_SESSION, type PracticeState } from "./freeThrow";
+import { GameGateContext } from "./gameGateContext";
 import { loadCourtModel } from "./loadCourtModel";
 
 const FIXTURE_SCALE = 1.2;
@@ -32,20 +33,27 @@ const FIXTURES: Fixture[] = RIGS.flatMap((rig) =>
 );
 
 export function useModel(moduleId: number): THREE.Group | null {
+  const gate = useContext(GameGateContext);
+  const deferred = gate?.isDeferred(moduleId) ?? false;
   const [model, setModel] = useState<THREE.Group | null>(null);
   useEffect(() => {
     let cancelled = false;
-    void loadCourtModel(moduleId).then((group) => {
+    const load = () => loadCourtModel(moduleId).then((group) => {
       group.traverse((object) => {
         object.castShadow = false;
         object.receiveShadow = false;
       });
       if (!cancelled) setModel(group);
+    }).catch(() => {
+      if (!cancelled && deferred) gate?.reportFailure();
     });
+    const stop = deferred && gate ? gate.whenPlayable(load) : undefined;
+    if (!stop) void load();
     return () => {
       cancelled = true;
+      stop?.();
     };
-  }, [moduleId]);
+  }, [moduleId, deferred, gate]);
   return model;
 }
 
@@ -202,7 +210,7 @@ export function ArenaLights() {
       {trusses?.map((segment, index) => <primitive key={`truss-${index}`} object={segment} />)}
       {models?.map((model, index) => <primitive key={`fixture-${index}`} object={model} />)}
       {rigs.map((rig, index) => (
-        <group key={`glow-${index}`}>
+        <group key={`glow-${index}`} userData={{ lowHide: true }}>
           <mesh
             geometry={beamGeometry}
             material={rig.material}
@@ -220,8 +228,10 @@ export function ArenaLights() {
           </mesh>
         </group>
       ))}
-      <CourtSpot from={[-3.4, 5.6, 8.2]} to={[0, 1.2, 11.4]} color={WARM} intensity={34} />
-      <CourtSpot from={[3.6, 5.8, 13.8]} to={[0.4, 0, 10]} color={COOL} intensity={20} />
+      <group userData={{ lowHide: true }}>
+        <CourtSpot from={[-3.4, 5.6, 8.2]} to={[0, 1.2, 11.4]} color={WARM} intensity={34} />
+        <CourtSpot from={[3.6, 5.8, 13.8]} to={[0.4, 0, 10]} color={COOL} intensity={20} />
+      </group>
     </group>
   );
 }

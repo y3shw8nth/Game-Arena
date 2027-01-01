@@ -87,7 +87,10 @@ export function pathLocked(game: Game): boolean {
   return game.draw.mode === "locked" && Boolean(game.draw.path?.ready);
 }
 
+type KickUndo = { kicks: number; score: number; goals: number; crowns: number; streak: number; bestStreak: number; crown: Point };
+
 export type Game = {
+  duelRoom?: string;
   draw: DrawState;
   phase: Phase;
   timer: number;
@@ -102,6 +105,10 @@ export type Game = {
   bestStreak: number;
   results: Outcome[];
   shot: Shot | null;
+  /** How things stood before the latest kick, so the Retry boost can put them back. */
+  undo: KickUndo | null;
+  /** Kicks left with the Sweet Strike boost. */
+  sweetKicks: number;
   crown: Point;
   ball: { x: number; y: number; z: number };
   velocity: { x: number; y: number; z: number };
@@ -130,6 +137,7 @@ function placeCrown(random: () => number): Point {
 
 export function newGame(random: () => number = Math.random): Game {
   return {
+    duelRoom: undefined,
     draw: newDraw(),
     phase: "ready",
     timer: 0,
@@ -144,6 +152,8 @@ export function newGame(random: () => number = Math.random): Game {
     bestStreak: 0,
     results: [],
     shot: null,
+    undo: null,
+    sweetKicks: 0,
     crown: placeCrown(random),
     ball: { x: 0, y: BALL_RADIUS, z: SPOT_Z },
     velocity: { x: 0, y: 0, z: 0 },
@@ -166,7 +176,7 @@ function nextKick(game: Game) {
   game.loose = false;
   game.draw = newDraw();
   game.ball = { x: 0, y: BALL_RADIUS, z: SPOT_Z };
-  game.crown = placeCrown(Math.random);
+  game.crown = placeCrown(game.duelRoom ? kickRandom(game.duelRoom, game.results.length) : Math.random);
 }
 
 /** Tap to lock: one press freezes the sweeping needle and strikes the ball. */
@@ -174,12 +184,83 @@ export function lockPower(game: Game, random: () => number = Math.random): boole
   if (game.phase !== "charging" || !pathLocked(game)) return false;
   const drawn = game.draw.path!;
   game.aim = { ...drawn.target };
+  game.undo = { kicks: game.results.length, score: game.score, goals: game.goals, crowns: game.crowns, streak: game.streak, bestStreak: game.bestStreak, crown: { ...game.crown } };
+  if (game.sweetKicks > 0) {
+    game.sweetKicks -= 1;
+    game.power = clamp(game.power, SWEET_LOW + 0.02, SWEET_HIGH - 0.02);
+  }
   game.shot = planShot(game, drawn.target, Math.max(0.08, game.power), random, drawn.curve);
   game.phase = "runup";
   game.timer = 0;
   return true;
 }
 
+
+export function canRetryKick(game: Game): boolean {
+  const { undo, results } = game;
+  // The final kick ends the shootout and posts the score, so it cannot be taken again.
+  return Boolean(undo) && !game.duelRoom && results.length === undo!.kicks + 1 && results.length < KICKS &&
+    results[results.length - 1] !== "goal" && (game.phase === "result" || game.phase === "aim" || game.phase === "charging");
+}
+
+/** Puts the last missed kick back on the spot. */
+export function retryKick(game: Game): boolean {
+  if (!canRetryKick(game)) return false;
+  const { kicks, crown, ...totals } = game.undo!;
+  game.results.length = kicks;
+  nextKick(game);
+  Object.assign(game, totals, { crown, undo: null, last: null });
+  return true;
+}
+
+// Room and kick determine all variation, independent of frame rate and player input timing.
+function kickRandom(room: string, kick: number) {
+  let seed = kick + 1;
+  for (let i = 0; i < room.length; i++) seed = Math.imul(seed ^ room.charCodeAt(i), 16777619);
+  return () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+}
+
+type DuelEvent = { seat: number; data: number[] };
+
+export function startDuel(game: Game, room: string, events: DuelEvent[] = []) {
+  start(game, kickRandom(room, 0));
+  game.duelRoom = room;
+  // Reconnect at the current turn. Keep the latest complete pair for animation.
+  while (game.results.length < KICKS - 1 && (game.results.length + 1) * 2 < events.length && replayDuelKick(game, events)) {
+    settleResult(game, game.shot!, []);
+    nextKick(game);
+  }
+}
+
+export function duelGoals(results: string[], seat: number): number {
+  return results.filter((result, kick) => kick % 2 === seat && result === "goal").length;
+}
+
+export function duelShot(game: Game) {
+  if (game.phase !== "charging" || !pathLocked(game)) return null;
+  const { target, curve } = game.draw.path!;
+  return [target.x, target.y, game.power, curve].map(value => Math.round(value * 1000));
+}
+
+/** Only replay complete, revealed pairs. Ignore echoes while the kick is in flight. */
+export function replayDuelKick(game: Game, events: DuelEvent[]): boolean {
+  const kick = game.results.length;
+  if (!game.duelRoom || kick >= KICKS || (game.phase !== "aim" && game.phase !== "charging")) return false;
+  const keeper = events[kick * 2];
+  const striker = events[kick * 2 + 1];
+  if (keeper?.seat !== 1 - kick % 2 || keeper.data.length !== 1 || striker?.seat !== kick % 2 || striker.data.length !== 4) return false;
+  const [x, y, power, curve] = striker.data;
+  game.aim = { x: x / 1000, y: y / 1000 };
+  game.power = power / 1000;
+  game.draw = newDraw();
+  game.shot = planShot(game, game.aim, Math.max(0.08, game.power), kickRandom(game.duelRoom, kick + KICKS), curve / 1000, keeper.data[0]);
+  game.phase = "runup";
+  game.timer = 0;
+  return true;
+}
 
 /** How far the ball can stray from the aim point at this power, in metres. */
 export function spread(power: number): number {
@@ -292,7 +373,7 @@ export function analyseStroke(stroke: Point[]): { points: Point[]; bow: number }
 }
 
 /** Everything about a kick is decided when it is struck; the scene then plays it out. */
-export function planShot(game: Game, aim: Point, power: number, random: () => number, curve = 0): Shot {
+export function planShot(game: Game, aim: Point, power: number, random: () => number, curve = 0, zone?: number): Shot {
   const error = spread(power);
   const tx = aim.x + gaussian(random) * error;
   let ty = aim.y + gaussian(random) * error * 0.6 + Math.max(0, power - 0.86) * 7;
@@ -302,10 +383,18 @@ export function planShot(game: Game, aim: Point, power: number, random: () => nu
   const seconds = SPOT_Z / (13 + 17 * power);
   const arc = (1 - power) * 0.55;
 
-  // Keeper: sometimes reads the kick, otherwise commits to a side. He reads soft kicks more often.
-  const reads = random() < Math.min(0.85, 0.32 + game.goals * 0.04 + Math.max(0, 0.6 - power) * 1.5);
+  // The keeper commits to one of six areas before the striker shoots. Check where
+  // the ball crosses the keeper's plane, including curl, not its final position.
+  const atKeeper = 1 - KEEPER_Z / SPOT_Z;
+  const ball = flightPoint({ tx, ty, arc, curve }, atKeeper);
+  const column = ball.x < -GOAL_HALF / 3 ? 0 : ball.x > GOAL_HALF / 3 ? 2 : 1;
+  const ballZone = column + (ball.y >= GOAL_HEIGHT / 2 ? 3 : 0);
   let dive: Point;
-  if (reads) {
+  if (zone !== undefined) {
+    dive = zone === ballZone
+      ? { x: ball.x, y: ball.y }
+      : { x: (zone % 3 - 1) * 2.65, y: zone >= 3 ? 2.1 : 0.55 };
+  } else if (random() < Math.min(0.85, 0.32 + game.goals * 0.04 + Math.max(0, 0.6 - power) * 1.5)) {
     // A curled ball leaves the boot heading along its launch tangent, so a keeper who reads the
     // kick follows where it seems to be going early and can be bent around.
     const readX = tx + curve * 1.6;
@@ -318,17 +407,15 @@ export function planShot(game: Game, aim: Point, power: number, random: () => nu
 
   const shot: Shot = {
     tx, ty, seconds, arc, dive,
-    diveSpeed: 8.3 + game.goals * 0.18,
+    diveSpeed: zone === undefined ? 8.3 + game.goals * 0.18 : 11,
     curve,
     outcome: "goal", points: 0, crown: false, topCorner: false,
   };
 
   const insideWidth = GOAL_HALF - Math.abs(tx);
   const underBar = GOAL_HEIGHT - ty;
-  const atKeeper = 1 - KEEPER_Z / SPOT_Z;
-  const ball = flightPoint(shot, atKeeper);
   const rig = keeperRig(dive, diveReach(shot, seconds * atKeeper));
-  const saved =
+  const saved = zone !== undefined ? zone === ballZone :
     segmentDistance(ball, rig.hip, rig.hands) < BALL_RADIUS + 0.21 ||
     segmentDistance(ball, { x: rig.hip.x, y: rig.hip.y - 0.55 }, rig.hip) < BALL_RADIUS + 0.17;
 
@@ -371,7 +458,7 @@ function arrive(game: Game, shot: Shot) {
   const vz = -SPOT_Z / shot.seconds;
   game.loose = true;
   if (shot.outcome === "saved") {
-    game.velocity = { x: vx * 0.25 + (game.ball.x >= 0 ? 2.6 : -2.6), y: 2.4 + Math.random() * 2, z: -vz * 0.22 };
+    game.velocity = { x: vx * 0.25 + (game.ball.x >= 0 ? 2.6 : -2.6), y: game.duelRoom ? 3.4 : 2.4 + Math.random() * 2, z: -vz * 0.22 };
   } else if (shot.outcome === "post") {
     const bar = GOAL_HEIGHT - shot.ty < 0.02;
     game.velocity = { x: bar ? vx * 0.3 : -vx * 0.6, y: bar ? 4.5 : vy * 0.3 + 1, z: -vz * 0.35 };

@@ -8,8 +8,10 @@ const ts = require("typescript");
 const PressResponder = require("react-native-web/dist/cjs/modules/usePressEvents/PressResponder");
 const app = ts.createSourceFile("App.tsx", readFileSync(new URL("../client/App.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
 
+const panel = ts.createSourceFile("PanelHeader.tsx", readFileSync(new URL("../client/src/PanelHeader.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
+
 test("feedback buttons support Space and Enter once per press", (t) => {
-  const labels = new Set(["Send arena feedback", "{feedbackTypes[kind]}", "{level}", "Cancel", "Send"]);
+  const labels = new Set(["{arenaFeedbackLabel}", "{feedbackTypes[kind]}", "{level}", "Close feedback", "Cancel", "Send"]);
   let release;
   t.after(() => { delete globalThis.document; });
   globalThis.document = {
@@ -19,7 +21,8 @@ test("feedback buttons support Space and Enter once per press", (t) => {
   function visit(node) {
     if (ts.isJsxElement(node) && node.openingElement.tagName.getText() === "Pressable") {
       const text = node.children.find(ts.isJsxElement);
-      const label = text?.children[0]?.getText();
+      const label = node.getSourceFile() === panel && node.getText().includes("accessibilityLabel={label}")
+        ? "Close feedback" : text?.children[0]?.getText();
       if (labels.delete(label)) {
         const role = node.openingElement.attributes.properties.find(p => p.name?.getText() === "accessibilityRole")?.initializer?.text;
         assert.equal(role, "button", label);
@@ -40,13 +43,23 @@ test("feedback buttons support Space and Enter once per press", (t) => {
     ts.forEachChild(node, visit);
   }
   visit(app);
+  visit(panel);
   assert.equal(labels.size, 0, [...labels].join(", "));
+});
+
+test("Close feedback stays above the scroll area and dismisses without submitting or clearing the draft", () => {
+  const source = app.getText();
+  const modal = source.slice(source.indexOf("<Modal visible={feedbackOpen}"));
+  const header = modal.slice(0, modal.indexOf("<ScrollView"));
+  assert.match(header, /Send feedback/);
+  assert.match(header, /<PanelHeader nativeID="feedback-close" label="Close feedback" onClose=\{\(\) => setFeedbackOpen\(false\)\}/);
+  assert.match(header, /<PanelBackdrop onClose=\{\(\) => setFeedbackOpen\(false\)\}/);
 });
 
 test("arena feedback message shows an accessible character count and limit warning", () => {
   const source = readFileSync(new URL("../client/App.tsx", import.meta.url), "utf8");
   assert.match(source, /nativeID="feedback-message"/);
-  assert.match(source, /nativeID="feedback-message-count"/);
+  assert.match(source, /nativeID="feedback-character-count"/);
   assert.match(source, /nativeID="feedback-message-limit"/);
   assert.match(source, /aria-describedby=\{/);
   assert.match(source, /accessibilityLiveRegion="none"/);
