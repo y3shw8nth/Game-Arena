@@ -23,7 +23,14 @@ import {
   View,
 } from "react-native";
 import Svg, { Path } from "react-native-svg";
-import { apiRequest, clientPlatform, defaultApiBase, feedbackCharacterCount, feedbackSubmitErrorMessage, resolveApiBase } from "./src/api";
+import { apiRequest, clientPlatform, defaultApiBase, feedbackSubmitErrorMessage, resolveApiBase } from "./src/api";
+import {
+  applyFeedbackMessage,
+  FEEDBACK_MESSAGE_MAX,
+  feedbackCountAccessibilityLabel,
+  feedbackCountLabel,
+  feedbackLimitNotice,
+} from "./src/feedbackMessage";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { finishSignOut, PENDING_SIGN_OUT } from "./src/signOut";
 import { ArenaCoin, ArenaCurrencyAmount } from "./src/ArenaCoin";
@@ -506,7 +513,9 @@ function Arena({ signOut }: { signOut: () => void }) {
   const feedbackRequest = useRef(0);
   const guestFeedbackSession = useRef("");
   const feedbackInput = useRef<ComponentRef<typeof TextInput>>(null);
+  const feedbackScroll = useRef<ComponentRef<typeof ScrollView>>(null);
   const [feedbackMessage, setFeedbackMessage] = useState("");
+  const [feedbackTruncated, setFeedbackTruncated] = useState(false);
   const [feedbackStatus, setFeedbackStatus] = useState("");
   const [feedbackContext, setFeedbackContext] = useState<{ source: FeedbackSource; game: string | null }>({ source: "arena", game: null });
   const [feedbackItems, setFeedbackItems] = useState<FeedbackItem[]>([]);
@@ -1840,6 +1849,7 @@ function Arena({ signOut }: { signOut: () => void }) {
     setFeedbackLoading(false);
     setFeedbackLoaded(false);
     setFeedbackMessage("");
+    setFeedbackTruncated(false);
     setFeedbackContext({ source: "arena", game: null });
     setFeedbackStatus("");
     setFeedbackOpen(false);
@@ -1873,6 +1883,7 @@ function Arena({ signOut }: { signOut: () => void }) {
   }
 
   function openFeedback(source: FeedbackSource) {
+    setFeedbackTruncated(false);
     setFeedbackOpen(true);
     // Refreshing advances feedbackRequest and would discard the pending send's result.
     if (sendingFeedback) return;
@@ -1884,7 +1895,14 @@ function Arena({ signOut }: { signOut: () => void }) {
   }
 
   async function sendFeedback() {
-    const message = feedbackMessage.trim();
+    const capped = applyFeedbackMessage(feedbackMessage);
+    if (capped.truncated) {
+      setFeedbackMessage(capped.value);
+      setFeedbackTruncated(true);
+      feedbackInput.current?.focus();
+      return;
+    }
+    const message = capped.value.trim();
     if (!message) {
       setFeedbackStatus(EMPTY_FEEDBACK_MESSAGE);
       feedbackInput.current?.focus();
@@ -1912,6 +1930,7 @@ function Arena({ signOut }: { signOut: () => void }) {
       });
       if (request !== feedbackRequest.current) return;
       setFeedbackMessage("");
+      setFeedbackTruncated(false);
       setFeedbackStatus(`Saved private report #${saved.id} · ${saved.priority ?? priority} · ${feedbackTypes[saved.kind]}`);
       await refreshFeedback();
       if (feedbackContext.source === "arena") {
@@ -2974,7 +2993,7 @@ function Arena({ signOut }: { signOut: () => void }) {
             <PanelHeader nativeID="feedback-close" label="Close feedback" onClose={() => setFeedbackOpen(false)}>
               <Text style={styles.cardTitle}>Send feedback</Text>
             </PanelHeader>
-            <ScrollView contentContainerStyle={styles.feedbackModalBody}>
+            <ScrollView ref={feedbackScroll} contentContainerStyle={styles.feedbackModalBody}>
               {feedbackGameTitle ? <Text style={styles.label}>Game: {feedbackGameTitle}</Text> : null}
               <Text style={styles.label}>Type</Text>
               <View style={styles.kindRow}>
@@ -3006,32 +3025,59 @@ function Arena({ signOut }: { signOut: () => void }) {
               <FeedbackPrivacy />
               <Text style={styles.copy}>Private to you and authorized reviewers. Never include passwords or tokens.</Text>
               {!profile && <Text style={styles.hint}>You can check guest reports until you refresh or leave this session. Sign in before submitting to keep access.</Text>}
-              <Text style={styles.label}>Message</Text>
+              <View style={styles.feedbackMessageHeader}>
+                <Text nativeID="feedback-message-label" style={styles.label}>Message</Text>
+                <Text
+                  nativeID="feedback-character-count"
+                  accessibilityLiveRegion="none"
+                  accessibilityLabel={feedbackCountAccessibilityLabel(feedbackMessage.length)}
+                  style={[
+                    styles.feedbackCount,
+                    feedbackMessage.length >= FEEDBACK_MESSAGE_MAX && styles.error,
+                  ]}
+                >
+                  {feedbackCountLabel(feedbackMessage.length)}
+                </Text>
+              </View>
               <TextInput
                 ref={feedbackInput}
+                nativeID="feedback-message"
                 editable={!sendingFeedback}
                 accessibilityLabel="Message"
+                accessibilityLabelledBy="feedback-message-label"
+                aria-labelledby="feedback-message-label"
+                aria-describedby={
+                  feedbackLimitNotice(feedbackMessage.length, feedbackTruncated)
+                    ? "feedback-character-count feedback-message-limit"
+                    : "feedback-character-count"
+                }
                 value={feedbackMessage}
                 onChangeText={(value) => {
-                  setFeedbackMessage(value);
-                  if (feedbackStatus === EMPTY_FEEDBACK_MESSAGE && value.trim()) {
+                  const next = applyFeedbackMessage(value);
+                  setFeedbackMessage(next.value);
+                  setFeedbackTruncated(next.truncated);
+                  if (feedbackStatus === EMPTY_FEEDBACK_MESSAGE && next.value.trim()) {
                     setFeedbackStatus("");
                   }
+                  if (next.atLimit) {
+                    requestAnimationFrame(() => feedbackScroll.current?.scrollToEnd({ animated: true }));
+                  }
                 }}
-                maxLength={1000}
                 multiline
                 placeholder="What happened, or what should we add?"
                 placeholderTextColor="#8d7564"
-                style={[styles.input, styles.textarea]}
+                style={[
+                  styles.input,
+                  styles.textarea,
+                  feedbackMessage.length >= FEEDBACK_MESSAGE_MAX && styles.textareaAtLimit,
+                ]}
               />
               <Text
-                nativeID="feedback-character-count"
+                nativeID="feedback-message-limit"
                 accessibilityLiveRegion="polite"
-                accessibilityLabel={feedbackCharacterCount(feedbackMessage).label + " characters"}
-                style={[styles.hint, feedbackCharacterCount(feedbackMessage).atLimit && styles.error]}
+                style={styles.feedbackLimitNotice}
               >
-                {feedbackCharacterCount(feedbackMessage).label}
-                {feedbackCharacterCount(feedbackMessage).warning ? "  " + feedbackCharacterCount(feedbackMessage).warning : ""}
+                {feedbackLimitNotice(feedbackMessage.length, feedbackTruncated)}
               </Text>
               <Text
                 accessibilityLiveRegion="polite"
@@ -3502,6 +3548,15 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(8, 5, 3, 0.6)",
   },
   textarea: { minHeight: 110, textAlignVertical: "top" },
+  textareaAtLimit: { borderColor: "#f0a8a0" },
+  feedbackMessageHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  feedbackCount: { color: "#9d8773", fontSize: 12, fontWeight: "700" },
+  feedbackLimitNotice: { color: "#f0a8a0", lineHeight: 18 },
   primaryButton: {
     backgroundColor: "#e8772e",
     borderColor: "#ffd18a",

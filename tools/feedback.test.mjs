@@ -55,3 +55,17 @@ test("Close feedback stays above the scroll area and dismisses without submittin
   assert.match(header, /<PanelHeader nativeID="feedback-close" label="Close feedback" onClose=\{\(\) => setFeedbackOpen\(false\)\}/);
   assert.match(header, /<PanelBackdrop onClose=\{\(\) => setFeedbackOpen\(false\)\}/);
 });
+
+test("arena feedback message shows an accessible character count and limit warning", () => {
+  const source = readFileSync(new URL("../client/App.tsx", import.meta.url), "utf8");
+  assert.match(source, /nativeID="feedback-message"/);
+  assert.match(source, /nativeID="feedback-character-count"/);
+  assert.match(source, /nativeID="feedback-message-limit"/);
+  assert.match(source, /aria-describedby=\{/);
+  assert.match(source, /accessibilityLiveRegion="none"/);
+  assert.match(source, /accessibilityLiveRegion="polite"/);
+  assert.match(source, /applyFeedbackMessage\(value\)/);
+  assert.match(source, /feedbackCountLabel\(feedbackMessage\.length\)/);
+  assert.match(source, /\{feedbackLimitNotice\(feedbackMessage\.length, feedbackTruncated\)\}/);
+  assert.doesNotMatch(source, /maxLength=\{1000\}/);
+});

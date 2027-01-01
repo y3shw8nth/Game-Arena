@@ -28,7 +28,7 @@
     }
   ],
   "total_suites": 26,
-  "total_tests": 1477,
+  "total_tests": 1481,
   "suites": [
     {
       "suite_name": "security",
@@ -36,7 +36,7 @@
       "type_label": "Backend",
       "workflow_name": "Lobby startup",
       "description": "Backend FastAPI, Postgres, auth, economy, feedback, and cache-header pytest suite.",
-      "test_count": 608,
+      "test_count": 609,
       "tests": [
         {
           "test_id": "backend/tests/test_ac_economy.py::test_only_developers_can_read_the_report",
@@ -335,236 +335,244 @@
           "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L292"
         },
         {
+          "test_id": "backend/tests/test_api.py::test_feedback_message_length_matches_client_limit",
+          "test_name": "test_feedback_message_length_matches_client_limit",
+          "description": "Verifies feedback message length matches client limit. (api)",
+          "file_path": "backend/tests/test_api.py",
+          "line_number": 331,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L331"
+        },
+        {
           "test_id": "backend/tests/test_api.py::test_rejects_empty_feedback",
           "test_name": "test_rejects_empty_feedback",
           "description": "Verifies rejects empty feedback. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 331,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L331"
+          "line_number": 350,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L350"
         },
         {
           "test_id": "backend/tests/test_api.py::test_missing_score",
           "test_name": "test_missing_score",
           "description": "Verifies missing score. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 344,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L344"
+          "line_number": 363,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L363"
         },
         {
           "test_id": "backend/tests/test_api.py::test_login_restores_returning_player",
           "test_name": "test_login_restores_returning_player",
           "description": "Verifies login restores returning player. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 350,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L350"
+          "line_number": 369,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L369"
         },
         {
           "test_id": "backend/tests/test_api.py::test_me_requires_sign_in",
           "test_name": "test_me_requires_sign_in",
           "description": "Verifies me requires sign in. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 394,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L394"
+          "line_number": 413,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L413"
         },
         {
           "test_id": "backend/tests/test_api.py::test_google_login_without_setup_is_unavailable",
           "test_name": "test_google_login_without_setup_is_unavailable",
           "description": "Verifies google login without setup is unavailable. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 399,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L399"
+          "line_number": 418,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L418"
         },
         {
           "test_id": "backend/tests/test_api.py::test_guest_wallet_starts_at_zero",
           "test_name": "test_guest_wallet_starts_at_zero",
           "description": "Verifies guest wallet starts at zero. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 408,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L408"
+          "line_number": 427,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L427"
         },
         {
           "test_id": "backend/tests/test_api.py::test_wallet_requires_identity",
           "test_name": "test_wallet_requires_identity",
           "description": "Verifies wallet requires identity. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 419,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L419"
+          "line_number": 438,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L438"
         },
         {
           "test_id": "backend/tests/test_api.py::test_concurrent_first_wallet_requests",
           "test_name": "test_concurrent_first_wallet_requests",
           "description": "Verifies concurrent first wallet requests. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 433,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L433"
+          "line_number": 452,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L452"
         },
         {
           "test_id": "backend/tests/test_api.py::test_today_offers_four_challenges",
           "test_name": "test_today_offers_four_challenges",
           "description": "Verifies today offers four challenges. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 513,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L513"
+          "line_number": 532,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L532"
         },
         {
           "test_id": "backend/tests/test_api.py::test_badges_are_no_longer_awarded",
           "test_name": "test_badges_are_no_longer_awarded",
           "description": "Verifies badges are no longer awarded. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 523,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L523"
+          "line_number": 542,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L542"
         },
         {
           "test_id": "backend/tests/test_api.py::test_shoot_20_challenge_counts_across_games_and_awards_once",
           "test_name": "test_shoot_20_challenge_counts_across_games_and_awards_once",
           "description": "Verifies shoot 20 challenge counts across games and awards once. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 536,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L536"
+          "line_number": 555,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L555"
         },
         {
           "test_id": "backend/tests/test_api.py::test_streak_challenge_tracks_best_streak",
           "test_name": "test_streak_challenge_tracks_best_streak",
           "description": "Verifies streak challenge tracks best streak. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 566,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L566"
+          "line_number": 585,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L585"
         },
         {
           "test_id": "backend/tests/test_api.py::test_extra_challenges_award_once",
           "test_name": "test_extra_challenges_award_once",
           "description": "Verifies extra challenges award once. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 577,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L577"
+          "line_number": 596,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L596"
         },
         {
           "test_id": "backend/tests/test_api.py::test_challenge_shot_requires_identity",
           "test_name": "test_challenge_shot_requires_identity",
           "description": "Verifies challenge shot requires identity. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 596,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L596"
+          "line_number": 615,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L615"
         },
         {
           "test_id": "backend/tests/test_api.py::test_signed_in_wallet_is_separate_from_guest",
           "test_name": "test_signed_in_wallet_is_separate_from_guest",
           "description": "Verifies signed in wallet is separate from guest. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 601,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L601"
+          "line_number": 620,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L620"
         },
         {
           "test_id": "backend/tests/test_api.py::test_arena_feedback_does_not_award_ac",
           "test_name": "test_arena_feedback_does_not_award_ac",
           "description": "Verifies arena feedback does not award ac. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 621,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L621"
+          "line_number": 640,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L640"
         },
         {
           "test_id": "backend/tests/test_api.py::test_galaxy_challenges_are_separate_and_award_once",
           "test_name": "test_galaxy_challenges_are_separate_and_award_once",
           "description": "Verifies galaxy challenges are separate and award once. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 638,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L638"
+          "line_number": 657,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L657"
         },
         {
           "test_id": "backend/tests/test_api.py::test_turbo_challenges_are_separate_and_award_once",
           "test_name": "test_turbo_challenges_are_separate_and_award_once",
           "description": "Verifies turbo challenges are separate and award once. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 659,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L659"
+          "line_number": 678,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L678"
         },
         {
           "test_id": "backend/tests/test_api.py::test_feedback_triage",
           "test_name": "test_feedback_triage",
           "description": "Verifies feedback triage. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 681,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L681"
+          "line_number": 700,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L700"
         },
         {
           "test_id": "backend/tests/test_api.py::test_feedback_guest_isolation",
           "test_name": "test_feedback_guest_isolation",
           "description": "Verifies feedback guest isolation. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 701,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L701"
+          "line_number": 720,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L720"
         },
         {
           "test_id": "backend/tests/test_api.py::test_feedback_account_isolation",
           "test_name": "test_feedback_account_isolation",
           "description": "Verifies feedback account isolation. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 736,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L736"
+          "line_number": 755,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L755"
         },
         {
           "test_id": "backend/tests/test_api.py::test_version",
           "test_name": "test_version",
           "description": "Verifies version. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 756,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L756"
+          "line_number": 775,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L775"
         },
         {
           "test_id": "backend/tests/test_api.py::test_api_browser_policy",
           "test_name": "test_api_browser_policy",
           "description": "Verifies api browser policy.",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 779,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L779"
+          "line_number": 798,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L798"
         },
         {
           "test_id": "backend/tests/test_api.py::test_browser_cookie_login_and_guest_feedback",
           "test_name": "test_browser_cookie_login_and_guest_feedback",
           "description": "Verifies browser cookie login and guest feedback. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 800,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L800"
+          "line_number": 819,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L819"
         },
         {
           "test_id": "backend/tests/test_api.py::test_login_throttle",
           "test_name": "test_login_throttle",
           "description": "Verifies login throttle. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 823,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L823"
+          "line_number": 842,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L842"
         },
         {
           "test_id": "backend/tests/test_api.py::test_feedback_read_only_access",
           "test_name": "test_feedback_read_only_access",
           "description": "Verifies feedback read only access. (api)",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 837,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L837"
+          "line_number": 856,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L856"
         },
         {
           "test_id": "backend/tests/test_api.py::test_leaderboard_keeps_best_attempt_before_limit_and_preserves_history",
           "test_name": "test_leaderboard_keeps_best_attempt_before_limit_and_preserves_history",
           "description": "The limit belongs to distinct ranked players, not raw attempts.",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 863,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L863"
+          "line_number": 882,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L882"
         },
         {
           "test_id": "backend/tests/test_api.py::test_leaderboard_ranks_accounts_by_id_and_does_not_merge_guest_names",
           "test_name": "test_leaderboard_ranks_accounts_by_id_and_does_not_merge_guest_names",
           "description": "An account's identity survives a rename; guest names cannot suppress a real account.",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 881,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L881"
+          "line_number": 900,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L900"
         },
         {
           "test_id": "backend/tests/test_api.py::test_cricket_leaderboard_best_row_metadata_and_deterministic_ties",
           "test_name": "test_cricket_leaderboard_best_row_metadata_and_deterministic_ties",
           "description": "Keep overs/result from the actual winning attempt and sort tied scores consistently.",
           "file_path": "backend/tests/test_api.py",
-          "line_number": 921,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L921"
+          "line_number": 940,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/backend/tests/test_api.py#L940"
         },
         {
           "test_id": "backend/tests/test_boost_prices.py::test_every_boost_is_listed_at_its_default",
@@ -4910,7 +4918,7 @@
       "type_label": "Unit",
       "workflow_name": "Lobby startup",
       "description": "Node built-in unit tests covering client models, rules, CI planners, and docs.",
-      "test_count": 751,
+      "test_count": 754,
       "tests": [
         {
           "test_id": "tools/ac-economy.test.mjs::numbers, dates and missing values are written for people",
@@ -7809,6 +7817,30 @@
           "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/tools/feedback.test.mjs#L50"
         },
         {
+          "test_id": "tools/feedback.test.mjs::arena feedback message shows an accessible character count and limit warning",
+          "test_name": "arena feedback message shows an accessible character count and limit warning",
+          "description": "Arena feedback message shows an accessible character count and limit warning.",
+          "file_path": "tools/feedback.test.mjs",
+          "line_number": 59,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/tools/feedback.test.mjs#L59"
+        },
+        {
+          "test_id": "tools/feedbackMessage.test.mjs::keyboard input at 999, 1000 and 1001 characters",
+          "test_name": "keyboard input at 999, 1000 and 1001 characters",
+          "description": "Keyboard input at 999, 1000 and 1001 characters.",
+          "file_path": "tools/feedbackMessage.test.mjs",
+          "line_number": 19,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/tools/feedbackMessage.test.mjs#L19"
+        },
+        {
+          "test_id": "tools/feedbackMessage.test.mjs::paste at 999, 1000 and 1001 characters",
+          "test_name": "paste at 999, 1000 and 1001 characters",
+          "description": "Paste at 999, 1000 and 1001 characters.",
+          "file_path": "tools/feedbackMessage.test.mjs",
+          "line_number": 42,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/tools/feedbackMessage.test.mjs#L42"
+        },
+        {
           "test_id": "tools/game-availability.test.mjs::only active games are discoverable, and archived games remain playable by link",
           "test_name": "only active games are discoverable, and archived games remain playable by link",
           "description": "Only active games are discoverable, and archived games remain playable by link.",
@@ -9477,8 +9509,8 @@
           "test_name": "a chosen match collapses other invitations until the next arrival",
           "description": "A chosen match collapses other invitations until the next arrival.",
           "file_path": "tools/multiplayer-layout.test.mjs",
-          "line_number": 345,
-          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/tools/multiplayer-layout.test.mjs#L345"
+          "line_number": 346,
+          "github_url": "https://github.com/Jayesh-Gaming-World/Game-Arena/blob/main/tools/multiplayer-layout.test.mjs#L346"
         },
         {
           "test_id": "tools/nav-screenshot.test.mjs::PNG compression and small color rounding differences are harmless",

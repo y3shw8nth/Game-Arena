@@ -239,6 +239,7 @@ test("opening queues blocks play and accepting a new match closes them across al
         releaseShot: () => shots++,
       },
       "./src/api": { defaultApiBase: noop, feedbackCharacterCount: () => ({}) },
+      "./src/feedbackMessage": load("src/feedbackMessage.ts"),
       "./src/wallet": { walletHeaders: noop },
       "./src/BuildInfo": { useBuildInfo: noop },
       "./src/GameGate": { GameGate: "gate" },
